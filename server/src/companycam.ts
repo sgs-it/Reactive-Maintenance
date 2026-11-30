@@ -177,8 +177,9 @@ export async function uploadPhoto(user: User, recordId: string, stage: string, m
 export async function fetchPhoto(user: User, id: string) {
   const { rows: [row] } = await db.query(`
     SELECT p.provider_id,j.companycam_project_id FROM photos p JOIN complaints c ON c.id=p.complaint_id
-    JOIN jobs j ON j.id=c.job_id JOIN active_job_access a ON a.job_id=j.id
-    WHERE p.id=$1 AND a.user_id=$2 AND
+    JOIN jobs j ON j.id=c.job_id
+    LEFT JOIN active_job_access a ON a.job_id=j.id AND a.user_id=$2
+    WHERE p.id=$1 AND ($3 = 'manager' OR a.user_id IS NOT NULL) AND
       ($3 <> 'client' OR (p.approved_at IS NOT NULL AND c.status='closed' AND p.stage IN ('Before','After')))`,
   [uuid(id), user.id, user.role]);
   if (!row) throw new RequestError(404, 'Photo not found.');

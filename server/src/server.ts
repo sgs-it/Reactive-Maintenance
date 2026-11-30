@@ -26,6 +26,7 @@ const loginAttempts = new Map<string, { count: number; reset: number }>();
 const loginWindow = 60_000;
 const contentTypes: Record<string, string> = {
   '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
   '.json': 'application/json', '.wasm': 'application/wasm', '.css': 'text/css',
   '.png': 'image/png', '.jpg': 'image/jpeg', '.webp': 'image/webp',
   '.svg': 'image/svg+xml', '.woff2': 'font/woff2', '.otf': 'font/otf', '.ttf': 'font/ttf',
@@ -88,9 +89,18 @@ async function serveWeb(path: string, req: IncomingMessage, res: ServerResponse)
   if (!file.startsWith(web + sep)) throw new RequestError(404, 'Page not found.');
   const info = await stat(file).catch(() => null);
   if (!info?.isFile()) throw new RequestError(404, 'Page not found. Build the Flutter web app first.');
+  const tag = `"${info.size.toString(16)}-${Math.trunc(info.mtimeMs).toString(16)}"`;
+  const cacheHeaders = { 'Cache-Control': 'no-cache', ETag: 'W/' + tag };
+  if (req.headers['if-none-match']?.split(',').some(value => {
+    const candidate = value.trim();
+    return candidate === '*' || candidate.replace(/^W\//, '') === tag;
+  })) {
+    res.writeHead(304, cacheHeaders);
+    return res.end();
+  }
   res.writeHead(200, {
+    ...cacheHeaders,
     'Content-Type': contentTypes[extname(file)] ?? 'application/octet-stream',
-    'Cache-Control': 'no-cache',
     'Content-Length': info.size,
   });
   if (req.method === 'HEAD') return res.end();
@@ -125,6 +135,7 @@ const server = createServer(async (req, res) => {
       return respond(res, await login(field(input, 'email', 254), passwordInput(input, 'password')));
     }
     const { user, tokenHash } = await authenticate(req.headers.authorization);
+    if (method === 'GET' && path === '/api/session') return respond(res, { user });
     if (method === 'GET' && path === '/api/accounts') return respond(res, await listAccounts(user));
     if (method === 'POST' && path === '/api/accounts') return respond(res, await createAccount(user, await json(req)), 201);
     const account = /^\/api\/accounts\/([^/]+)(?:\/jobs\/([^/]+))?$/.exec(path);
@@ -192,6 +203,9 @@ const server = createServer(async (req, res) => {
 if (!process.env.DATABASE_URL) throw new Error('Set DATABASE_URL before starting RMCS.');
 await checkAuthConfiguration();
 await migrate();
+// Older versions allowed a 100% update to remain in an editable stage.
+await db.query(`UPDATE complaints SET status='verification'
+  WHERE progress=100 AND status IN ('open','assigned','in_progress','on_hold')`);
 await db.query('DELETE FROM sessions WHERE expires_at < now()');
 server.listen(port, host, () => console.log(`RMCS listening on http://${host}:${port}`));
 

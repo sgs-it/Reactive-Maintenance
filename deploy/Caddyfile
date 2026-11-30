@@ -3,5 +3,5 @@
   request_body {
     max_size 11MB
   }
-  reverse_proxy app:8080
+  reverse_proxy {$RMCS_UPSTREAM:app:8080}
 }

@@ -16,7 +16,7 @@ export async function hashPassword(password: string, salt = randomBytes(16).toSt
 }
 
 export function validNewPassword(password: unknown): password is string {
-  return typeof password === 'string' && password.length >= 14 && password.length <= 256 &&
+  return typeof password === 'string' && password.length >= 6 && password.length <= 256 &&
     password === password.trim();
 }
 
@@ -71,7 +71,7 @@ export async function login(email: string, password: string) {
 
 export async function changePassword(user: User, current: string, replacement: unknown) {
   if (!validNewPassword(replacement)) {
-    throw new RequestError(400, 'Use 14–256 characters without spaces at the beginning or end.');
+    throw new RequestError(400, 'Use 6–256 characters without spaces at the beginning or end.');
   }
   if (current === replacement) throw new RequestError(400, 'Choose a different password.');
   if (useSupabaseAuth()) {

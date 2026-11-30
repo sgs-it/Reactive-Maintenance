@@ -1,0 +1,33 @@
+services:
+  db:
+    networks:
+      default:
+      rmcs_backend:
+        aliases:
+          - rmcs-db
+
+  api-gw:
+    depends_on: !override
+      auth:
+        condition: service_healthy
+    ports: !reset []
+
+  rmcs-auth-tls:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      api-gw:
+        condition: service_healthy
+    volumes:
+      - ./rmcs-auth.Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./rmcs-tls:/tls:ro
+    networks:
+      default:
+      rmcs_backend:
+        aliases:
+          - rmcs-auth
+
+networks:
+  rmcs_backend:
+    name: landscape-rmcs-backend
+    external: true

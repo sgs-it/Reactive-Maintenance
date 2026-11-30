@@ -1,0 +1,13 @@
+{
+  auto_https disable_redirects
+}
+
+https://rmcs-auth {
+  tls /tls/server.crt /tls/server.key
+  handle /auth/v1/* {
+    reverse_proxy api-gw:8000
+  }
+  handle {
+    respond 404
+  }
+}

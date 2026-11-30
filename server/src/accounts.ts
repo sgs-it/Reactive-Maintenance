@@ -45,7 +45,7 @@ export async function createAccount(actor: User, input: Input) {
   if (exists) throw new RequestError(409, 'An RMCS account already uses this email address.');
   const password = input.password;
   if ((!hosted || password !== undefined) && !validNewPassword(password)) {
-    throw new RequestError(400, 'Use an initial password of 14–256 characters without spaces at either end.');
+    throw new RequestError(400, 'Use an initial password of 6–256 characters without spaces at either end.');
   }
 
   let authUserId: string | null = null;

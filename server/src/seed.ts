@@ -37,7 +37,7 @@ try {
     }
     console.log('RMCS access granted.');
   } else {
-    if (!validNewPassword(password)) throw new Error('Set RMCS_USER_PASSWORD to a password of 14–256 characters.');
+    if (!validNewPassword(password)) throw new Error('Set RMCS_USER_PASSWORD to a password of 6–256 characters.');
     const { rowCount } = await db.query(
       'INSERT INTO users(name,email,password_hash,role) VALUES($1,$2,$3,$4) ON CONFLICT (email) DO NOTHING',
       [name, email, await hashPassword(password), role],

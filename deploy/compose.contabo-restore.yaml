@@ -1,0 +1,15 @@
+services:
+  app:
+    environment:
+      NODE_EXTRA_CA_CERTS: /run/rmcs-auth-ca.crt
+    ports: !override
+      - "127.0.0.1:18081:8080"
+    volumes:
+      - ${RMCS_AUTH_CA:?Set the Contabo Auth CA path}:/run/rmcs-auth-ca.crt:ro
+    networks: !override
+      rmcs_backend:
+
+networks:
+  rmcs_backend:
+    name: landscape-rmcs-backend
+    external: true
