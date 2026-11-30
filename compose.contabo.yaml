@@ -1,0 +1,18 @@
+name: landscape-rmcs
+
+services:
+  app:
+    extends:
+      file: compose.supabase.yaml
+      service: app
+    ports:
+      - "127.0.0.1:${RMCS_PREVIEW_PORT:-18080}:8080"
+    networks:
+      rmcs_ingress:
+        aliases:
+          - rmcs
+
+networks:
+  rmcs_ingress:
+    name: landscape-rmcs-ingress
+    external: true

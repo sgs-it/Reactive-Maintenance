@@ -11,17 +11,17 @@ RMCS helps Italian Planters LLC manage landscape and irrigation maintenance acro
 | Screen | How it is used |
 | --- | --- |
 | Dashboard | Review open work, in-progress requests and closures. Select a metric to open its queue. Staff also see overdue work. |
-| Projects | Managers and Engineers register the project name, location, emirate and client. Grant job access to individual accounts and link a CompanyCam project. One job can have many service requests. |
+| Projects | Managers and Engineers register the project name, unique job code, location, emirate and client. Select Other to enter an emirate or region manually. Grant project access to individual accounts and link a CompanyCam project. One project can have many service requests. |
 | Service Requests | Register the title, description, category, priority, required action and UAE due date. The signed-in person is the requester. Selecting Other requires a category description. Priorities are Critical, High, Medium and Low. Search by reference or site, filter by job and assignee, and open the request for actions, activity and photos. |
 | Alerts | Open assignments, returned work, requests due today or tomorrow, overdue work and pending reviews. Engineers and Managers see alerts after two or more recorded provider upload failures for the same request in 24 hours. The open workspace refreshes approximately every minute. |
 | Reports | On the web portal, authorized reviewers can filter, inspect charts and download Excel or PDF. The status and assignee charts operate on the selected records. |
-| Profile | Review the signed-in identity, change the password and sign out. Engineers and Managers can open **User Accounts** here. |
+| Profile | Review the signed-in identity, change the password and sign out. Engineers and Managers can open **User Accounts** here. New passwords require 6–256 characters. |
 
 ### Example field workflow
 
 1. A Manager or Engineer creates the project and grants access to the Supervisor, field worker and client.
-2. Users with project access select **New Service Request** to record an irrigation leak. An Engineer assigns a Supervisor. That Supervisor assigns a Team Leader / Foreman with active project access. **Assignment Tracking** records both handoffs. **Profile → My Request Tracking** shows requests the person raised, assigned or received.
-3. The assignee starts work, captures a **Before** photo, updates progress and remarks, and submits completed work for verification. The assignee can put work on hold and resume it.
+2. Users with project access select **New Service Request** to record an irrigation leak. An Engineer assigns a Supervisor and can select a Worker (Team Leader / Foreman) in the same action. The assigned Supervisor can select or replace the Worker while the request is active and before verification. **Assignment Tracking** records who made each handoff, the previous assignee, and when it happened. **Profile → My Request Tracking** shows requests the person raised, assigned or received.
+3. The assignee starts work, captures a **Before** photo, updates progress and remarks, and saves the final update at 100%. This sends the request to **Awaiting Verification** and locks progress edits. Returning it for rework allows the assignee to resume updates after restarting work. The assignee can put work on hold and resume it.
 4. A Supervisor, Manager or Engineer verifies the work or returns it for rework. Verification sends the request to Engineer review. At this stage an Engineer can return it for correction or close it with resolution notes.
 5. The Engineer approves individual Before or After photos for the client. A client with active job access can see approved photos after closure. Reopening sends the request back to rework. The activity history retains the earlier actions.
 
@@ -31,11 +31,11 @@ RMCS helps Italian Planters LLC manage landscape and irrigation maintenance acro
 | --- | --- |
 | Team Leader / Foreman (`foreman`) | Register requests, view shared staff photos, upload photos and update work assigned to them. |
 | Supervisor (`supervisor`) | Staff functions plus assignment, verification, return for rework and web reports. |
-| Manager (`manager`) | Create projects, grant access, register requests, review work, export reports and manage accounts. |
+| Manager (`manager`) | Monitor all projects, service requests, assignments, activity history and photos. Export reports across all projects. Create projects, manage accounts and perform permitted workflow actions on projects with an active grant. |
 | Engineer (`engineer`) | Create jobs, grant access, administer accounts they create, assign and verify work, approve client photos, close and reopen requests. Can export reports. |
 | Client (`client`) | View granted jobs, simplified request status and approved completion photos. Create service requests within granted projects and track their assignment history. |
 
-A role determines permitted actions. A job grant determines where a person can act, and an assignment determines who can update the work. Grants can have a start and end time. The API checks the current grant when serving protected records and images. Client responses omit internal descriptions, progress photos and review remarks.
+A role determines permitted actions. A project grant determines where a person can act, and an assignment determines who can update the work. Grants can have a start and end time. Managers can view all projects and their records. Their Projects page marks projects outside their active grants as View only. Other roles need an active grant to see project records and images. Client responses omit internal descriptions, progress photos and review remarks.
 
 In **Profile → User Accounts**, only a Manager can create or link an account. Engineers and Managers can manage eligible existing accounts they created and schedule access to jobs they can share. Only Managers can assign or edit the Manager role. Changing a managed user’s role or deactivating the account ends its RMCS sessions.
 
@@ -43,7 +43,7 @@ In **Profile → User Accounts**, only a Manager can create or link an account. 
 
 Use **Unassigned**, **Due Today**, **Overdue** or **Awaiting Verification** with a site and staff filter to plan a shift. Assignee choices show matching request counts. **Open** means the initial open status. **All Unclosed** also includes assigned, in-progress, on-hold, rework and review stages. Due Today and Overdue use the UAE calendar and exclude closed requests.
 
-Excel includes request number, site, client, title, category, priority, status, assignee, received date, due date, closure date, calendar days and overdue flag. PDF provides a printable summary of the filtered requests. Calendar days run from receipt to closure, or to today for an active or reopened request. Time on hold counts toward this measure.
+Excel includes request number, site, client, title, category, priority, status, assignee, supervisor, worker, received date, due date, closure date, calendar days and overdue flag. Its **Assignment History** sheet lists the handoffs for the exported requests. PDF shows the same assignment history below each request. Calendar days run from receipt to closure, or to today for an active or reopened request. Time on hold counts toward this measure.
 
 Reports show the oldest active request age by assignee and group repeated categories at a site. A repeated category is a lead for investigation. **Site repair history** opens other accessible requests matching the client, site and location, including each request’s gallery.
 
@@ -93,6 +93,39 @@ Open [the local portal](http://127.0.0.1:8080) and sign in with a Supabase email
    ```
 
 5. Point your domain to the VM and allow HTTPS and HTTP for Caddy. Open `https://YOUR-DOMAIN/api/health` and verify `{"ready":true}`. Sign in as the first Engineer, create a pilot job, grant access and verify a second user’s view. Health checks cover database connectivity. The photo workflow has its own acceptance test.
+
+### Deploy RMCS as a Contabo platform module
+
+Place the RMCS release in `/opt/landscape-sme/modules/reactive-maintenance/`. Include the compiled `app/build/web` bundle. Configure the server-only `.env` and Supabase CA as described in the [managed backend guide](deploy/supabase-companycam.md). Use the existing Supabase project for the hosting migration and provide the CompanyCam key and the Supabase secret key if those features are enabled on the current host.
+
+Run the first deployment behind the VPS loopback interface. Create the RMCS ingress network once, then start and check the module from the release directory.
+
+```bash
+docker network create landscape-rmcs-ingress
+RMCS_DOMAIN=localhost docker compose -f compose.contabo.yaml config --quiet
+RMCS_DOMAIN=localhost docker compose -f compose.contabo.yaml up -d --build --wait
+curl -fsS http://127.0.0.1:18080/api/health
+```
+
+Forward local port 18080 over SSH to preview the site from an administrator workstation. When previewing against live services, use read-only checks. Verify assignment, progress and photo uploads against isolated test records and a test CompanyCam project.
+
+For an Android preview, keep the SSH tunnel open, run `adb reverse tcp:18080 tcp:18080`, and build with `flutter build apk --debug --dart-define=RMCS_API_ORIGIN=http://127.0.0.1:18080`. The debug build permits HTTP on the device's loopback address. Use the company HTTPS origin for distribution.
+
+For HTTPS, point the chosen hostname to the VPS, set `RMCS_DOMAIN` in the server's `.env`, and make ports 80 and 443 reachable. From the RMCS release directory, start the edge proxy with `docker compose --env-file .env -f deploy/compose.contabo-edge.yaml up -d`. The `landscape-edge` project owns the public HTTP and HTTPS ports. Add future modules as separate Compose projects with their own ingress networks and hostnames handled by that proxy. Keep Azure available until the public URL and mobile release pass verification.
+
+### Rehearse a move from managed Supabase to Contabo
+
+The [private installer](deploy/install-contabo-supabase.sh) uses a pinned Supabase Docker release and starts PostgreSQL, Auth, and the private gateway on the RMCS server. The [restore script](deploy/restore-contabo-rmcs.sh) accepts the source PostgreSQL administrator connection and the existing CompanyCam key through hidden terminal prompts. It imports RMCS schemas and password-based identities into a fresh target, compares [record counts and photo-reference fingerprints](deploy/verify-contabo-migration.sql), and starts an isolated preview on port 18081. Users sign in again with their existing passwords. CompanyCam retains the original photo files.
+
+Use the rehearsal to verify a real staff login and CompanyCam access. For production cutover, schedule a brief write freeze on all apps using the original database, take and verify a fresh export, and switch the company HTTPS hostname and mobile build to the verified release. Preserve the original environments for rollback and configure encrypted off-server backups for the new PostgreSQL instance.
+
+### Italian Planters public RMCS
+
+The production hostname is `rmcs.italianplanters.com`. Host Nginx proxies that hostname to the self-hosted RMCS container on loopback port 18081. [Private setup](deploy/prepare-contabo-rmcs-private.sh) keeps the proxy on loopback port 18082 for acceptance, sets the Supabase Auth site and redirect URLs, and compares the restored database with the source. The [publication script](deploy/publish-contabo-rmcs.sh) separates Let's Encrypt issuance and renewal testing from opening HTTPS. The Auth gateway and database are reachable only inside Docker. The [app redeploy helper](deploy/redeploy-contabo-preview.sh) updates the application behind the same loopback port.
+
+From `app/`, pass `--dart-define-from-file=config/production.json` to the Android or iOS build to use the production RMCS origin. Sign mobile distribution builds with the company's release credentials.
+
+On the Android build, select **Enable biometric sign-in on this phone** when signing in with a password. After completing Android’s prompt, use **Sign In with Biometrics** when reopening the app. It requires an enrolled fingerprint or a face unlock method that Android certifies for secure app authentication. The app keeps an encrypted RMCS session on the phone. Sign-out, session expiry, or a change to biometric enrollment requires the account password again.
 
 ### Configuration reference
 
