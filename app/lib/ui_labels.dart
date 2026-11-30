@@ -9,7 +9,7 @@ const workspaceDestinations = [
   (Icons.bar_chart_rounded, 'Reports'),
 ];
 
-const newServiceRequestLabel = 'New Service Request';
+const newServiceRequestLabel = 'Create new Service request';
 const newJobLabel = 'New Project';
 const signOutLabel = 'Sign Out';
 const downloadExcelLabel = 'Download Excel';

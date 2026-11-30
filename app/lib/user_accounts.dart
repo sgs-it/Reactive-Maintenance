@@ -1,3 +1,4 @@
+import 'field_ui.dart';
 import 'package:flutter/material.dart';
 
 import 'api.dart';
@@ -162,10 +163,10 @@ class _AccountFormState extends State<_AccountForm> {
               !RegExp(r'^[^\s@]+@[^\s@]+\.[^\s@]+$').hasMatch(address)
         ? 'Enter a valid email address.'
         : enterPassword &&
-              (initialPassword.length < 14 ||
+              (initialPassword.length < 6 ||
                   initialPassword.length > 256 ||
                   initialPassword != initialPassword.trim())
-        ? 'Use 14–256 characters with no spaces at either end.'
+        ? 'Use 6–256 characters with no spaces at either end.'
         : null;
     if (validation != null) {
       setState(() => error = validation);
@@ -198,7 +199,8 @@ class _AccountFormState extends State<_AccountForm> {
     final hosted = widget.settings['hosted'] == true;
     final canCreate = widget.settings['can_create_credentials'] == true;
     final enterPassword = !editing && (!hosted || createCredentials);
-    return AlertDialog(
+    return FieldForm(
+      busy: saving,
       title: Text(editing ? 'Edit Account' : 'Add User'),
       scrollable: true,
       content: SizedBox(
@@ -287,7 +289,7 @@ class _AccountFormState extends State<_AccountForm> {
                 autocorrect: false,
                 decoration: InputDecoration(
                   labelText: 'Initial Password',
-                  helperText: 'At least 14 characters',
+                  helperText: 'At least 6 characters',
                   suffixIcon: IconButton(
                     tooltip: showPassword ? 'Hide password' : 'Show password',
                     onPressed: saving
@@ -497,7 +499,8 @@ class _JobAccessFormState extends State<_JobAccessForm> {
   @override
   Widget build(BuildContext context) {
     final limit = _date(widget.job['visible_until']);
-    return AlertDialog(
+    return FieldForm(
+      busy: saving,
       title: Text(textOf(widget.job, 'site')),
       scrollable: true,
       content: SizedBox(

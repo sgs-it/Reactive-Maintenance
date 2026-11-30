@@ -3,6 +3,9 @@ import 'dart:async';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'api.dart';
+import 'field_ui.dart';
+import 'mobile_request_photo.dart';
+import 'request_notifications.dart';
 import 'main.dart';
 import 'complaint.dart';
 import 'forms.dart';
@@ -52,9 +55,12 @@ class _WorkspaceState extends State<Workspace> {
   String? jobFilter;
   String? staffFilter;
   int tab = 0;
+  bool filtersExpanded = false;
+  String alertFilter = 'All';
   bool busy = false;
   String? selectedComplaint;
   final webSearch = TextEditingController();
+  final requestScroll = ScrollController(keepScrollOffset: false);
   Timer? accessRefresh;
   bool get client => widget.user['role'] == 'client';
   bool get canCreateProject =>
@@ -64,6 +70,8 @@ class _WorkspaceState extends State<Workspace> {
   bool get canReport =>
       ['engineer', 'manager', 'supervisor'].contains(widget.user['role']);
   List<Data> get jobs => records(snapshot ?? {}, 'jobs');
+  List<Data> get writableJobs =>
+      jobs.where((job) => job['can_write'] != false).toList();
   List<Data> get complaints => records(snapshot ?? {}, 'complaints');
   Map<String, String> get assignees => {
     for (final row in complaints)
@@ -87,6 +95,7 @@ class _WorkspaceState extends State<Workspace> {
     accessRefresh?.cancel();
     poll?.cancel();
     webSearch.dispose();
+    requestScroll.dispose();
     super.dispose();
   }
 
@@ -122,6 +131,13 @@ class _WorkspaceState extends State<Workspace> {
           }
         }
         setState(() {
+          if (snapshot == null &&
+              !kIsWeb &&
+              !client &&
+              widget.user['role'] != 'manager' &&
+              records(result, 'complaints').any(isAssignedToMe)) {
+            filter = 'My assigned';
+          }
           snapshot = result;
           if (jobFilter != null && !jobs.any((job) => job['id'] == jobFilter)) {
             jobFilter = null;
@@ -157,13 +173,14 @@ class _WorkspaceState extends State<Workspace> {
     }).toList();
   }
 
-  Future<void> open(Data complaint) async {
+  Future<void> open(Data complaint, {bool photosFirst = false}) async {
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => ComplaintPage(
           api: widget.api,
           user: widget.user,
           complaint: complaint,
+          photosFirst: photosFirst,
           related: siteHistory(complaint),
           onOpen: open,
           job: jobFor(complaint),
@@ -278,6 +295,8 @@ class _WorkspaceState extends State<Workspace> {
       webSearch.clear();
       jobFilter = jobId;
       staffFilter = null;
+      filtersExpanded = false;
+      selectedComplaint = null;
     });
   }
 
@@ -288,36 +307,59 @@ class _WorkspaceState extends State<Workspace> {
 
   bool matchesScope(Data row, String scope) {
     if (jobFilter != null && row['job_id'] != jobFilter) return false;
-    final selected = switch (scope) {
-      'My assigned' =>
-        row['assigned_to'] == widget.user['id'] && !resolved(row),
-      'Due today' => row['due_today'] == true,
-      'Unassigned' => row['assigned_to'] == null && !resolved(row),
-      'Verification' => row['status'] == 'verification',
-      'Active' => !resolved(row),
-      'Open' => row['status'] == 'open',
-      'In progress' => row['status'] == 'in_progress',
-      'Overdue' => row['overdue'] == true,
-      'Closed' || 'Solved' => resolved(row),
-      _ => true,
-    };
+    if (!inRequestScope(row, scope)) return false;
     final term = search.trim().toLowerCase();
+    if (term.isEmpty) return true;
     final job = jobFor(row);
-    return selected &&
-        [
-          row['code'],
-          row['title'],
-          row['category'],
-          job['site'],
-          job['location'],
-          job['code'],
-          job['client_name'],
-        ].any(
-          (value) => value?.toString().toLowerCase().contains(term) ?? false,
-        );
+    return [
+      row['code'],
+      row['title'],
+      row['category'],
+      job['site'],
+      job['location'],
+      job['code'],
+      job['client_name'],
+    ].any((value) => value?.toString().toLowerCase().contains(term) ?? false);
+  }
+
+  bool inRequestScope(Data row, String scope) => switch (scope) {
+    'Assigned' => row['assigned_to'] != null && !resolved(row),
+    'My assigned' => isAssignedToMe(row),
+    'Closed this month' => closedThisMonth(row),
+    'High priority' => highPriority(row),
+    'Due today' => row['due_today'] == true,
+    'Unassigned' => row['assigned_to'] == null && !resolved(row),
+    'Verification' => row['status'] == 'verification',
+    'Active' => !resolved(row),
+    'Open' => row['status'] == 'open',
+    'In progress' => row['status'] == 'in_progress',
+    'Overdue' => row['overdue'] == true,
+    'Closed' || 'Solved' => resolved(row),
+    _ => true,
+  };
+
+  bool isAssignedToMe(Data row) {
+    final id = widget.user['id'];
+    return !resolved(row) &&
+        (row['my_responsibility'] == true ||
+            (id != null &&
+                (row['assigned_to'] == id || row['supervisor_id'] == id)));
   }
 
   String staffKey(Data row) => (row['assigned_to'] as String?) ?? 'unassigned';
+
+  bool highPriority(Data row) =>
+      !resolved(row) && ['Critical', 'High'].contains(row['priority']);
+
+  bool closedThisMonth(Data row) {
+    final closed = DateTime.tryParse(
+      textOf(row, 'closed_at'),
+    )?.toUtc().add(const Duration(hours: 4));
+    final now = DateTime.now().toUtc().add(const Duration(hours: 4));
+    return resolved(row) &&
+        closed?.year == now.year &&
+        closed?.month == now.month;
+  }
 
   Widget staffPicker({String? scope}) {
     final matching = complaints.where(
@@ -350,7 +392,7 @@ class _WorkspaceState extends State<Workspace> {
       ('unassigned', 'Unassigned', counts['unassigned'] ?? 0),
     ];
     return DropdownButtonFormField<String>(
-      key: ValueKey(staffFilter),
+      key: ValueKey(('assignee', staffFilter)),
       initialValue: staffFilter ?? 'all',
       isExpanded: true,
       decoration: const InputDecoration(
@@ -377,11 +419,27 @@ class _WorkspaceState extends State<Workspace> {
     builder: (context, space) {
       if (kIsWeb) return webWorkspace(space.maxWidth >= 1060);
       final wide = space.maxWidth >= 960;
-      final visibleTabs = [0, 1, 2, if (!client) 3, 4];
+      final visibleTabs = [
+        0,
+        1,
+        if (client || wide) 2 else 6,
+        if (!client) 3,
+        4,
+      ];
+      final menuTabs = [0, 1, 2, if (!client) 3, 4];
+      const phoneLabels = [
+        'Home',
+        'Requests',
+        'Projects',
+        'Alerts',
+        'Profile',
+        'Reports',
+        'Photos',
+      ];
       final name = textOf(widget.user, 'name');
       final avatar = CircleAvatar(
         radius: 18,
-        backgroundColor: const Color(0xffdff0e0),
+        backgroundColor: const Color(0xff17832e),
         child: Text(
           name
               .split(' ')
@@ -392,29 +450,196 @@ class _WorkspaceState extends State<Workspace> {
           style: const TextStyle(
             fontSize: 13,
             fontWeight: FontWeight.w800,
-            color: green,
+            color: Colors.white,
           ),
         ),
       );
       final label = client && tab == 0
           ? 'Client Portal'
+          : tab == 6
+          ? 'Photos'
           : workspaceDestinations[tab].$2;
       return Scaffold(
+        appBar: wide
+            ? null
+            : AppBar(
+                title: tab == 0
+                    ? const Brand()
+                    : tab == 1
+                    ? Row(
+                        children: [
+                          const Brand(),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Text(
+                              client ? 'Service Requests' : 'Assigned Requests',
+                              maxLines: 2,
+                              style: const TextStyle(
+                                fontSize: 17,
+                                fontWeight: FontWeight.bold,
+                              ),
+                            ),
+                          ),
+                        ],
+                      )
+                    : Text(
+                        switch (tab) {
+                          1 =>
+                            client ? 'Service Requests' : 'Assigned Requests',
+                          3 => 'Notifications',
+                          4 => 'Profile & Settings',
+                          _ => label,
+                        },
+                        style: const TextStyle(
+                          fontSize: 19,
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                actions: [
+                  if (tab == 1)
+                    IconButton(
+                      tooltip: newServiceRequestLabel,
+                      onPressed: () => create(),
+                      icon: const Icon(Icons.add),
+                    ),
+                  if (tab == 3)
+                    IconButton(
+                      tooltip: 'Profile & Settings',
+                      onPressed: () => setState(() => tab = 4),
+                      icon: const Icon(Icons.settings_outlined),
+                    ),
+
+                  if (tab == 0 && !client)
+                    IconButton(
+                      tooltip: 'Open alerts',
+                      onPressed: () => setState(() => tab = 3),
+                      icon: const Icon(Icons.notifications_none_rounded),
+                    ),
+                  if (tab == 0)
+                    IconButton(
+                      tooltip: 'Open profile',
+                      onPressed: () => setState(() => tab = 4),
+                      icon: avatar,
+                    ),
+                  const SizedBox(width: 8),
+                ],
+              ),
+        drawer: wide
+            ? null
+            : Drawer(
+                child: SafeArea(
+                  child: ListView(
+                    children: [
+                      const Padding(
+                        padding: EdgeInsets.all(20),
+                        child: Brand(),
+                      ),
+                      for (final index in [...menuTabs, if (!client) 6])
+                        ListTile(
+                          leading: Icon(
+                            index == 6
+                                ? Icons.photo_camera_outlined
+                                : workspaceDestinations[index].$1,
+                          ),
+                          title: Text(
+                            index == 6
+                                ? 'Photos'
+                                : workspaceDestinations[index].$2,
+                          ),
+                          selected: index == tab,
+                          onTap: () {
+                            Navigator.pop(context);
+                            setState(() => tab = index);
+                          },
+                        ),
+                    ],
+                  ),
+                ),
+              ),
         bottomNavigationBar: wide
             ? null
-            : NavigationBar(
-                height: 65,
-                backgroundColor: Colors.white,
-                selectedIndex: visibleTabs.indexOf(tab),
-                onDestinationSelected: (index) =>
-                    setState(() => tab = visibleTabs[index]),
-                destinations: [
-                  for (final index in visibleTabs)
-                    NavigationDestination(
-                      icon: Icon(workspaceDestinations[index].$1),
-                      label: workspaceDestinations[index].$2,
-                    ),
-                ],
+            : Material(
+                color: Colors.white,
+                elevation: 4,
+                shadowColor: fieldBorder,
+                child: SafeArea(
+                  top: false,
+                  child: Row(
+                    children: [
+                      for (final index in visibleTabs)
+                        Expanded(
+                          child: Semantics(
+                            selected: index == tab,
+                            button: true,
+                            child: InkWell(
+                              onTap: () => setState(() => tab = index),
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  vertical: 9,
+                                ),
+                                child: Column(
+                                  mainAxisSize: MainAxisSize.min,
+                                  children: [
+                                    Badge(
+                                      isLabelVisible:
+                                          index == 3 &&
+                                          complaints.any(
+                                            (r) =>
+                                                r['overdue'] == true ||
+                                                r['status'] == 'verification' ||
+                                                r['status'] ==
+                                                    'engineer_review',
+                                          ),
+                                      child: Icon(
+                                        switch (index) {
+                                          0 =>
+                                            index == tab
+                                                ? Icons.home
+                                                : Icons.home_outlined,
+                                          1 =>
+                                            index == tab
+                                                ? Icons.assignment
+                                                : Icons.assignment_outlined,
+                                          6 => Icons.photo_camera_outlined,
+                                          _ => workspaceDestinations[index].$1,
+                                        },
+                                        color: index == tab
+                                            ? const Color(0xff15822b)
+                                            : muted,
+                                        size: 23,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      phoneLabels[index],
+                                      style: TextStyle(
+                                        fontSize: 11,
+                                        color: index == tab ? green : muted,
+                                        fontWeight: index == tab
+                                            ? FontWeight.bold
+                                            : FontWeight.normal,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Container(
+                                      width: 25,
+                                      height: 2,
+                                      decoration: BoxDecoration(
+                                        color: index == tab
+                                            ? const Color(0xff138424)
+                                            : Colors.transparent,
+                                        borderRadius: BorderRadius.circular(2),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
               ),
         body: SafeArea(
           child: Row(
@@ -443,7 +668,7 @@ class _WorkspaceState extends State<Workspace> {
                         ),
                       ),
                       const SizedBox(height: 38),
-                      for (final index in visibleTabs)
+                      for (final index in menuTabs)
                         Padding(
                           padding: const EdgeInsets.only(bottom: 5),
                           child: ListTile(
@@ -493,37 +718,40 @@ class _WorkspaceState extends State<Workspace> {
               Expanded(
                 child: Column(
                   children: [
-                    Container(
-                      height: 65,
-                      color: Colors.white,
-                      padding: EdgeInsets.symmetric(horizontal: wide ? 28 : 17),
-                      child: Row(
-                        children: [
-                          if (wide)
-                            Text(
-                              label,
-                              style: const TextStyle(
-                                fontWeight: FontWeight.w700,
-                                fontSize: 15,
-                              ),
-                            )
-                          else
-                            const Brand(),
-                          const Spacer(),
-                          IconButton(
-                            tooltip: 'Refresh',
-                            onPressed: busy ? null : refresh,
-                            icon: const Icon(Icons.refresh_rounded),
-                          ),
-                          const SizedBox(width: 6),
-                          InkWell(
-                            onTap: () => setState(() => tab = 4),
-                            customBorder: const CircleBorder(),
-                            child: avatar,
-                          ),
-                        ],
+                    if (wide)
+                      Container(
+                        height: 65,
+                        color: Colors.white,
+                        padding: EdgeInsets.symmetric(
+                          horizontal: wide ? 28 : 17,
+                        ),
+                        child: Row(
+                          children: [
+                            if (wide)
+                              Text(
+                                label,
+                                style: const TextStyle(
+                                  fontWeight: FontWeight.w700,
+                                  fontSize: 15,
+                                ),
+                              )
+                            else
+                              const Brand(),
+                            const Spacer(),
+                            IconButton(
+                              tooltip: 'Refresh',
+                              onPressed: busy ? null : refresh,
+                              icon: const Icon(Icons.refresh_rounded),
+                            ),
+                            const SizedBox(width: 6),
+                            InkWell(
+                              onTap: () => setState(() => tab = 4),
+                              customBorder: const CircleBorder(),
+                              child: avatar,
+                            ),
+                          ],
+                        ),
                       ),
-                    ),
                     if (busy)
                       const LinearProgressIndicator(minHeight: 2)
                     else
@@ -532,6 +760,8 @@ class _WorkspaceState extends State<Workspace> {
                       child: RefreshIndicator(
                         onRefresh: refresh,
                         child: ListView(
+                          key: PageStorageKey(('workspace-tab', tab)),
+                          controller: tab == 1 && !wide ? requestScroll : null,
                           physics: const AlwaysScrollableScrollPhysics(),
                           padding: EdgeInsets.fromLTRB(
                             wide ? 29 : 16,
@@ -561,8 +791,12 @@ class _WorkspaceState extends State<Workspace> {
                                 1 => register(wide),
                                 2 => jobList(),
                                 3 => alerts(),
+                                6 => phonePhotos(),
                                 _ => profile(),
                               },
+                            if (tab == 1 && !wide && snapshot != null)
+                              for (final row in complaints.where(matches))
+                                mobileRequestCard(row),
                           ],
                         ),
                       ),
@@ -898,20 +1132,11 @@ class _WorkspaceState extends State<Workspace> {
         client ? 'Solved' : 'Closed',
       ),
     ];
-    final projectCreator = canCreateProject;
-    final primary = projectCreator
-        ? WebAction(
-            label: newJobLabel,
-            icon: Icons.add,
-            onTap: () => create(job: true),
-          )
-        : jobs.isNotEmpty
-        ? WebAction(
-            label: newServiceRequestLabel,
-            icon: Icons.add,
-            onTap: () => create(),
-          )
-        : null;
+    final requestAction = WebAction(
+      label: newServiceRequestLabel,
+      icon: Icons.add,
+      onTap: () => create(),
+    );
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -968,14 +1193,12 @@ class _WorkspaceState extends State<Workspace> {
             client
                 ? 'Maintenance requests at your assigned sites.'
                 : 'Reactive maintenance · Projects, service requests and resolution tracking',
-            action: tab == 1 && jobs.isNotEmpty
-                ? WebAction(
-                    label: newServiceRequestLabel,
-                    icon: Icons.add,
-                    onTap: () => create(),
-                  )
-                : primary,
+            action: desktop ? requestAction : null,
           ),
+        if (!desktop) ...[
+          const SizedBox(height: 12),
+          Align(alignment: Alignment.centerRight, child: requestAction),
+        ],
         if (tab == 0 && (desktop || !client)) ...[
           const SizedBox(height: 15),
           MetricCards(
@@ -989,22 +1212,11 @@ class _WorkspaceState extends State<Workspace> {
                   accent: accent,
                   tint: tint,
                   selected: filter == scope,
-                  onTap: () => selectFilter(scope),
+                  onTap: () => showQueue(scope),
                 ),
             ],
           ),
         ],
-        if (!desktop &&
-            jobs.isNotEmpty &&
-            (client || (projectCreator && tab == 0)))
-          Align(
-            alignment: Alignment.centerRight,
-            child: TextButton.icon(
-              onPressed: () => create(),
-              icon: const Icon(Icons.add, size: 17),
-              label: const Text(newServiceRequestLabel),
-            ),
-          ),
         const SizedBox(height: 14),
         if (tab == 1) sitePicker(),
         if (desktop)
@@ -1311,17 +1523,169 @@ class _WorkspaceState extends State<Workspace> {
           'Overdue',
         ),
     ];
+    if (!wide && !client) {
+      final fieldStats = [
+        (
+          'Assigned Requests',
+          Icons.assignment_outlined,
+          const Color(0xffe2f1e4),
+          green,
+          widget.user['role'] == 'manager' ? 'Assigned' : 'My assigned',
+        ),
+        (
+          'In Progress',
+          Icons.timelapse_rounded,
+          const Color(0xffe1eff8),
+          const Color(0xff225e83),
+          'In progress',
+        ),
+        (
+          'Completed (This Month)',
+          Icons.task_alt,
+          const Color(0xffe5f4ec),
+          green,
+          'Closed this month',
+        ),
+        (
+          'High Priority',
+          Icons.priority_high_rounded,
+          const Color(0xffffefd6),
+          const Color(0xff944d11),
+          'High priority',
+        ),
+      ];
+      return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          GardenStrip(
+            art: 'welcome-palms',
+            colors: const [Color(0xfff7fcff), Color(0xffdfedf6)],
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const FieldGreeting(),
+                Text(
+                  '$name 👋',
+                  style: const TextStyle(
+                    fontSize: 25,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+                Text(
+                  "${roleLabels[widget.user['role']] ?? ''} · Operations",
+                  style: const TextStyle(color: muted),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          const GardenStrip(
+            art: 'dashboard-garden',
+            colors: [Color(0xff69ac34), Color(0xff087640), Color(0xff00573d)],
+            child: FractionallySizedBox(
+              widthFactor: .76,
+              alignment: Alignment.centerLeft,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Operations dashboard',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 12,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  SizedBox(height: 8),
+                  Text(
+                    'Keep our landscapes healthy & beautiful.',
+                    style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 23,
+                      height: 1.15,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                  SizedBox(height: 8),
+                  Text(
+                    'Manage your assigned requests, update progress, and close works on the go.',
+                    style: TextStyle(color: Colors.white, fontSize: 14),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 12),
+          LayoutBuilder(
+            builder: (context, space) => Wrap(
+              spacing: 10,
+              runSpacing: 10,
+              children: [
+                for (final (label, icon, fill, color, scope) in fieldStats)
+                  SizedBox(
+                    width: (space.maxWidth - 10) / 2,
+                    child: Panel(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 10,
+                        vertical: 22,
+                      ),
+                      onTap: () => showQueue(scope),
+                      child: Row(
+                        children: [
+                          CircleAvatar(
+                            radius: 17,
+                            backgroundColor: fill,
+                            child: Icon(icon, size: 19, color: color),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  '${complaints.where((row) => inRequestScope(row, scope)).length}',
+                                  style: const TextStyle(
+                                    fontSize: 28,
+                                    height: 1.1,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                                Text(
+                                  label,
+                                  style: const TextStyle(
+                                    fontSize: 14,
+                                    color: muted,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 12),
+          FilledButton.icon(
+            onPressed: () => create(),
+            icon: const Icon(Icons.add),
+            label: const Text(newServiceRequestLabel),
+          ),
+        ],
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        const FieldGreeting(),
         PageHeading(
           client ? 'Your maintenance requests' : 'Dashboard',
-          client
-              ? 'Track maintenance at your assigned locations.'
-              : 'Welcome, ${name.split(' ').first}.',
+          client ? 'Track maintenance at your assigned locations.' : name,
           action: wide || client
               ? FilledButton.icon(
-                  onPressed: jobs.isEmpty ? null : () => create(),
+                  onPressed: () => create(),
                   icon: const Icon(Icons.add),
                   label: const Text(newServiceRequestLabel),
                 )
@@ -1365,11 +1729,12 @@ class _WorkspaceState extends State<Workspace> {
                       ),
                       if (!wide && jobs.isNotEmpty) ...[
                         const SizedBox(height: 12),
-                        FilledButton.tonalIcon(
-                          onPressed: () => create(),
-                          icon: const Icon(Icons.add),
-                          label: const Text(newServiceRequestLabel),
-                        ),
+                        if (writableJobs.isNotEmpty)
+                          FilledButton.tonalIcon(
+                            onPressed: () => create(),
+                            icon: const Icon(Icons.add),
+                            label: const Text(newServiceRequestLabel),
+                          ),
                       ],
                     ],
                   ),
@@ -1447,92 +1812,196 @@ class _WorkspaceState extends State<Workspace> {
 
   Widget register(bool wide) {
     final shown = complaints.where(matches).toList();
+    final scopes = [
+      if (filter == 'All') ('All', 'All'),
+      if (!client && widget.user['role'] == 'manager') ('Assigned', 'Assigned'),
+      if (!client) ('My assigned', 'My Assigned'),
+      if (!client && filter == 'Closed this month')
+        ('Closed this month', 'Closed this month'),
+      if (!client && filter == 'High priority')
+        ('High priority', 'High priority'),
+      ('In progress', 'In Progress'),
+      (client ? 'Solved' : 'Closed', 'Completed'),
+      if (filter != 'All') ('All', 'All'),
+      ('Open', 'Open'),
+      ('Active', 'All Unclosed'),
+      if (!client) ..._workQueues,
+    ];
+    final scopeCounts = {
+      for (final (value, _) in scopes)
+        value: complaints.where((row) => matches(row, value)).length,
+    };
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        PageHeading(
-          'Service Requests',
-          '${shown.length} ${shown.length == 1 ? 'request' : 'requests'}',
-          action: jobs.isEmpty
-              ? null
-              : FilledButton.icon(
-                  onPressed: () => create(),
-                  icon: const Icon(Icons.add),
-                  label: Text(newServiceRequestLabel),
-                ),
-        ),
-        const SizedBox(height: 17),
-        TextFormField(
-          key: ValueKey(jobFilter),
-          initialValue: search,
-          decoration: const InputDecoration(
-            hintText: 'Search by request number, site, or title',
-            prefixIcon: Icon(Icons.search),
+        if (wide)
+          PageHeading(
+            'Service Requests',
+            '${shown.length} ${shown.length == 1 ? 'request' : 'requests'}',
+            action: FilledButton.icon(
+              onPressed: () => create(),
+              icon: const Icon(Icons.add),
+              label: const Text(newServiceRequestLabel),
+            ),
           ),
-          onChanged: (value) => setState(() => search = value),
-        ),
-        const SizedBox(height: 10),
-        sitePicker(),
-        if (!client) ...[staffPicker(), const SizedBox(height: 10)],
-        Wrap(
-          spacing: 7,
-          runSpacing: 3,
-          children: [
-            for (final (value, label) in [
-              ('All', 'All Statuses'),
-              if (!client) ('My assigned', 'Assigned to Me'),
-              ('Open', 'Open'),
-              ('Active', 'All Unclosed'),
-              ('In progress', 'In Progress'),
-              if (!client) ..._workQueues,
-              (client ? 'Solved' : 'Closed', 'Closed'),
-            ])
-              ChoiceChip(
-                label: Text(label),
-                selected: filter == value,
-                onSelected: (_) => setState(() => filter = value),
-              ),
-            if (jobFilter != null)
-              InputChip(
-                label: Text(
-                  jobs.firstWhere((job) => job['id'] == jobFilter)['site']
-                      as String,
-                ),
-                onDeleted: () => setState(() => jobFilter = null),
-              ),
-            if (kIsWeb &&
-                [
-                  'engineer',
-                  'manager',
-                  'supervisor',
-                ].contains(widget.user['role']))
-              PopupMenuButton<String>(
-                tooltip: 'Download Service Request Report',
-                onSelected: export,
-                itemBuilder: (_) => const [
-                  PopupMenuItem(value: 'xlsx', child: Text(downloadExcelLabel)),
-                  PopupMenuItem(value: 'pdf', child: Text(downloadPdfLabel)),
-                ],
-                child: const Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 9, vertical: 10),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.file_download_outlined, size: 17),
-                      SizedBox(width: 5),
-                      Text('Export'),
-                    ],
+        const SizedBox(height: 17),
+        if (!wide) ...[
+          SingleChildScrollView(
+            scrollDirection: Axis.horizontal,
+            child: Row(
+              children: [
+                for (final (value, label) in scopes)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 7),
+                    child: ChoiceChip(
+                      selected: filter == value,
+                      label: Text('$label (${scopeCounts[value] ?? 0})'),
+                      showCheckmark: false,
+                      selectedColor: green,
+                      labelStyle: TextStyle(
+                        color: filter == value ? Colors.white : ink,
+                      ),
+                      onSelected: (_) => setState(() => filter = value),
+                    ),
                   ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+        ],
+        Row(
+          children: [
+            Expanded(
+              child: TextField(
+                key: const ValueKey('request-search'),
+                controller: webSearch,
+                decoration: const InputDecoration(
+                  hintText: 'Search by RM No., location or issue',
+                  prefixIcon: Icon(Icons.search),
                 ),
+                onChanged: (value) => setState(() => search = value),
+              ),
+            ),
+            if (!wide)
+              IconButton(
+                tooltip: 'Project and assignee filters',
+                icon: Icon(
+                  Icons.filter_alt_outlined,
+                  color:
+                      filtersExpanded ||
+                          staffFilter != null ||
+                          jobFilter != null
+                      ? green
+                      : muted,
+                ),
+                onPressed: () =>
+                    setState(() => filtersExpanded = !filtersExpanded),
               ),
           ],
         ),
+        const SizedBox(height: 10),
+        if (wide || filtersExpanded) ...[
+          sitePicker(),
+          if (!client) ...[const SizedBox(height: 8), staffPicker()],
+          const SizedBox(height: 10),
+        ],
+        if (!wide &&
+            (search.isNotEmpty || staffFilter != null || jobFilter != null))
+          Text(
+            '${shown.length} matching requests',
+            style: const TextStyle(color: muted),
+          ),
+        if (wide)
+          Wrap(
+            spacing: 7,
+            runSpacing: 3,
+            children: [
+              for (final (value, label) in [
+                ('All', 'All Statuses'),
+                if (!client) ('My assigned', 'Assigned to Me'),
+                ('Open', 'Open'),
+                ('Active', 'All Unclosed'),
+                ('In progress', 'In Progress'),
+                if (!client) ..._workQueues,
+                (client ? 'Solved' : 'Closed', 'Closed'),
+              ])
+                ChoiceChip(
+                  label: Text(label),
+                  selected: filter == value,
+                  onSelected: (_) => setState(() => filter = value),
+                ),
+              if (jobFilter != null)
+                InputChip(
+                  label: Text(
+                    jobs.firstWhere((job) => job['id'] == jobFilter)['site']
+                        as String,
+                  ),
+                  onDeleted: () => setState(() => jobFilter = null),
+                ),
+              if (kIsWeb &&
+                  [
+                    'engineer',
+                    'manager',
+                    'supervisor',
+                  ].contains(widget.user['role']))
+                PopupMenuButton<String>(
+                  tooltip: 'Download Service Request Report',
+                  onSelected: export,
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(
+                      value: 'xlsx',
+                      child: Text(downloadExcelLabel),
+                    ),
+                    PopupMenuItem(value: 'pdf', child: Text(downloadPdfLabel)),
+                  ],
+                  child: const Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 9, vertical: 10),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        Icon(Icons.file_download_outlined, size: 17),
+                        SizedBox(width: 5),
+                        Text('Export'),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
         const SizedBox(height: 12),
-        queue(shown, wide),
+        if (wide || shown.isEmpty) queue(shown, wide),
       ],
     );
   }
 
+  Widget mobileRequestCard(Data row) => Padding(
+    key: ValueKey(row['id']),
+    padding: const EdgeInsets.only(bottom: 10),
+    child: Panel(
+      padding: const EdgeInsets.all(10),
+      onTap: () => open(row),
+      child: RequestIdentity(
+        row: row,
+        site: [
+          jobFor(row)['site'],
+          jobFor(row)['location'],
+        ].whereType<String>().where((s) => s.isNotEmpty).join(' · '),
+        navigable: true,
+        image: MobileRequestPhoto(
+          api: widget.api,
+          id: row['id'] as String,
+          revision: snapshot,
+          fallback: ColoredBox(
+            color: const Color(0xffe4efe8),
+            child: Icon(
+              categoryIcon(textOf(row, 'category')),
+              color: fieldGreen,
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
   Widget queue(List<Data> rows, bool wide) {
     if (rows.isEmpty) {
       return const Panel(
@@ -1542,6 +2011,7 @@ class _WorkspaceState extends State<Workspace> {
         ),
       );
     }
+    if (!wide) return Column(children: rows.map(mobileRequestCard).toList());
     return Panel(
       padding: EdgeInsets.zero,
       child: Column(
@@ -1676,7 +2146,9 @@ class _WorkspaceState extends State<Workspace> {
     children: [
       PageHeading(
         'Projects',
-        'Locations you can access.',
+        widget.user['role'] == 'manager'
+            ? 'All projects and their service requests.'
+            : 'Locations you can access.',
         action: canCreateProject
             ? FilledButton.icon(
                 onPressed: () => create(job: true),
@@ -1705,9 +2177,14 @@ class _WorkspaceState extends State<Workspace> {
                   ),
                 ),
                 Text(
-                  '${job['code']} · ${job['location']}',
+                  [job['code'], job['location'], job['emirate']]
+                      .whereType<String>()
+                      .where((value) => value.isNotEmpty)
+                      .join(' · '),
                   style: const TextStyle(color: muted),
                 ),
+                if (job['can_write'] == false)
+                  const Text('View only', style: TextStyle(color: muted)),
                 const SizedBox(height: 8),
                 Wrap(
                   spacing: 8,
@@ -1724,19 +2201,23 @@ class _WorkspaceState extends State<Workspace> {
                       icon: const Icon(Icons.add),
                       label: const Text(newServiceRequestLabel),
                     ),
-                    if (!client && job['photos_linked'] == true)
+                    if (!client &&
+                        job['can_write'] != false &&
+                        job['photos_linked'] == true)
                       TextButton.icon(
                         onPressed: () => uploadProjectPhoto(job),
                         icon: const Icon(Icons.add_a_photo_outlined),
                         label: const Text('Upload Photo'),
                       ),
-                    if (canCreateProject && job['photos_linked'] != true)
+                    if (canCreateProject &&
+                        job['can_write'] != false &&
+                        job['photos_linked'] != true)
                       TextButton.icon(
                         onPressed: busy ? null : () => linkPhotos(job),
                         icon: const Icon(Icons.link),
                         label: const Text('Link CompanyCam'),
                       ),
-                    if (canCreateProject)
+                    if (canCreateProject && job['can_write'] != false)
                       TextButton.icon(
                         onPressed: () => showDialog<void>(
                           context: context,
@@ -1830,6 +2311,52 @@ class _WorkspaceState extends State<Workspace> {
   String get draftPrefix =>
       FieldDraft.prefix(widget.api.serverOrigin, widget.user['id'] as String);
 
+  Widget phonePhotos() {
+    final projects = writableJobs.where((job) => job['photos_linked'] == true);
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const Text(
+          'Project uploads',
+          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 8),
+        if (projects.isEmpty)
+          const Panel(
+            child: Text('No writable projects linked to CompanyCam.'),
+          ),
+        for (final job in projects)
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.add_a_photo_outlined, color: green),
+              title: Text(textOf(job, 'site')),
+              subtitle: Text(textOf(job, 'code')),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => uploadProjectPhoto(job),
+            ),
+          ),
+        const SizedBox(height: 16),
+        const Text(
+          'Service request photos',
+          style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
+        ),
+        const SizedBox(height: 8),
+        if (complaints.isEmpty)
+          const Panel(child: Text('No service requests available.')),
+        for (final row in complaints)
+          Card(
+            child: ListTile(
+              leading: const Icon(Icons.photo_library_outlined, color: green),
+              title: Text(textOf(row, 'title')),
+              subtitle: Text(textOf(row, 'code')),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: () => open(row, photosFirst: true),
+            ),
+          ),
+      ],
+    );
+  }
+
   Widget alerts() {
     final attention = complaints
         .where(
@@ -1848,22 +2375,70 @@ class _WorkspaceState extends State<Workspace> {
                   row['status'] == 'engineer_review'),
         )
         .toList();
+    bool showType(String type) => alertFilter == 'All' || alertFilter == type;
+    final alertsShown = attention.where(
+      (row) =>
+          alertFilter == 'All' ||
+          (showType('Assignments') &&
+              row['assigned_to'] == widget.user['id']) ||
+          (showType('Approvals') &&
+              ['verification', 'engineer_review'].contains(row['status'])) ||
+          (showType('Due') &&
+              [
+                row['overdue'],
+                row['due_today'],
+                row['due_tomorrow'],
+              ].contains(true)),
+    );
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const PageHeading(
-          'Alerts',
-          'Assignments, overdue work and pending reviews.',
+        if (kIsWeb)
+          const PageHeading(
+            'Alerts',
+            'Assignments, overdue work and pending reviews.',
+          ),
+        SingleChildScrollView(
+          scrollDirection: Axis.horizontal,
+          child: Row(
+            children: [
+              for (final type in [
+                'All',
+                'Assignments',
+                'Updates',
+                'Approvals',
+                'Due',
+                'Uploads',
+              ])
+                Padding(
+                  padding: const EdgeInsets.only(right: 6),
+                  child: ChoiceChip(
+                    label: Text(type),
+                    selected: alertFilter == type,
+                    onSelected: (_) => setState(() => alertFilter = type),
+                  ),
+                ),
+            ],
+          ),
         ),
-        const SizedBox(height: 16),
-        for (final alert in records(snapshot ?? {}, 'upload_alerts'))
-          for (final row in complaints.where((r) => r['id'] == alert['id']))
-            ListTile(
-              title: Text("Repeated upload failures · ${row['code']}"),
-              subtitle: Text("${alert['failures']} failures in 24 hours"),
-              onTap: () => open(row),
-            ),
-        if (!client)
+        const SizedBox(height: 10),
+        if (!kIsWeb && !['Due', 'Uploads'].contains(alertFilter))
+          RequestNotifications(
+            key: ObjectKey(snapshot),
+            api: widget.api,
+            rows: complaints,
+            filter: alertFilter,
+            open: open,
+          ),
+        if (showType('Uploads'))
+          for (final alert in records(snapshot ?? {}, 'upload_alerts'))
+            for (final row in complaints.where((r) => r['id'] == alert['id']))
+              ListTile(
+                title: Text("Repeated upload failures · ${row['code']}"),
+                subtitle: Text("${alert['failures']} failures in 24 hours"),
+                onTap: () => open(row),
+              ),
+        if (!client && alertFilter == 'All')
           FutureBuilder<List<String>>(
             future: FieldDraft.pending(draftPrefix),
             builder: (context, snapshot) {
@@ -1916,25 +2491,50 @@ class _WorkspaceState extends State<Workspace> {
               );
             },
           ),
-        if (attention.isEmpty &&
-            records(snapshot ?? {}, 'upload_alerts').isEmpty)
-          const Text('No requests need attention.'),
-        for (final row in attention)
-          ListTile(
-            title: Text("${row['code']} · ${row['title']}"),
-            subtitle: Text(
-              [
-                if (row['status'] == 'rework') 'Returned for rework',
-                if (row['assigned_to'] == widget.user['id']) 'Assigned to you',
-                if (row['overdue'] == true) 'Overdue',
-                if (row['due_today'] == true) 'Due today',
-                if (row['due_tomorrow'] == true) 'Due tomorrow',
-                if (row['status'] == 'verification') 'Awaiting verification',
-                if (row['status'] == 'engineer_review')
-                  'Awaiting engineer review',
-              ].join(' · '),
+        if (alertsShown.isEmpty &&
+            (!showType('Uploads') ||
+                records(snapshot ?? {}, 'upload_alerts').isEmpty))
+          if (kIsWeb ||
+              ['Due', 'Uploads'].contains(alertFilter) ||
+              complaints.isEmpty)
+            const Text('No requests need attention.'),
+        for (final row in alertsShown)
+          Card(
+            child: ListTile(
+              leading: CircleAvatar(
+                backgroundColor: row['overdue'] == true
+                    ? const Color(0xffffede4)
+                    : const Color(0xffdef0e2),
+                child: Icon(
+                  row['overdue'] == true
+                      ? Icons.schedule
+                      : Icons.assignment_outlined,
+                  color: row['overdue'] == true
+                      ? const Color(0xff975012)
+                      : green,
+                ),
+              ),
+              trailing: const Icon(Icons.chevron_right),
+              title: Text(
+                "${row['title']}",
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+              subtitle: Text(
+                [
+                  textOf(row, 'code'),
+                  if (row['status'] == 'rework') 'Returned for rework',
+                  if (row['assigned_to'] == widget.user['id'])
+                    'Assigned to you',
+                  if (row['overdue'] == true) 'Overdue',
+                  if (row['due_today'] == true) 'Due today',
+                  if (row['due_tomorrow'] == true) 'Due tomorrow',
+                  if (row['status'] == 'verification') 'Awaiting verification',
+                  if (row['status'] == 'engineer_review')
+                    'Awaiting engineer review',
+                ].join(' · '),
+              ),
+              onTap: () => open(row),
             ),
-            onTap: () => open(row),
           ),
       ],
     );
@@ -1946,69 +2546,177 @@ class _WorkspaceState extends State<Workspace> {
       request['received_by_me'] == true ||
       request['my_responsibility'] == true;
 
+  Future<void> changeOwnPassword() async {
+    final changed = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => ChangePasswordForm(api: widget.api),
+    );
+    if (changed != true || !mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text('Password changed. Sign in with your new password.'),
+      ),
+    );
+    widget.onSignOut();
+  }
+
   Widget profile() => Column(
     crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      const PageHeading('Profile', 'Your RMCS account'),
-      const SizedBox(height: 18),
-      Panel(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(
-              textOf(widget.user, 'name'),
-              style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 20),
-            ),
-            const SizedBox(height: 5),
-            Text(
-              textOf(widget.user, 'email'),
-              style: const TextStyle(color: muted),
-            ),
-            Text(
-              roleLabels[widget.user['role']] ?? '',
-              style: const TextStyle(color: muted),
-            ),
-            const SizedBox(height: 16),
-            Wrap(
-              spacing: 10,
-              runSpacing: 8,
-              children: [
-                if (canManageAccounts)
-                  OutlinedButton.icon(
-                    onPressed: () => Navigator.of(context).push<void>(
-                      MaterialPageRoute(
-                        builder: (_) => UserAccounts(api: widget.api),
+      if (kIsWeb)
+        const PageHeading('Profile', 'Your RMCS account')
+      else
+        GardenStrip(
+          art: 'profile-garden',
+          colors: const [Color(0xffe6f7d9), Color(0xffe1f4ea)],
+          child: Row(
+            children: [
+              CircleAvatar(
+                radius: 30,
+                backgroundColor: const Color(0xff128236),
+                foregroundColor: Colors.white,
+                child: Text(
+                  textOf(widget.user, 'name')
+                      .trim()
+                      .split(RegExp(r'\s+'))
+                      .where((p) => p.isNotEmpty)
+                      .take(2)
+                      .map((p) => p.characters.first)
+                      .join(),
+                  style: const TextStyle(
+                    fontWeight: FontWeight.bold,
+                    fontSize: 24,
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      textOf(widget.user, 'name'),
+                      style: const TextStyle(
+                        fontWeight: FontWeight.w800,
+                        fontSize: 21,
                       ),
                     ),
-                    icon: const Icon(Icons.manage_accounts_outlined),
-                    label: const Text('User Accounts'),
-                  ),
-                OutlinedButton.icon(
-                  onPressed: () async {
-                    final changed = await showDialog<bool>(
-                      context: context,
-                      barrierDismissible: false,
-                      builder: (_) => ChangePasswordForm(api: widget.api),
-                    );
-                    if (changed != true || !mounted) return;
-                    ScaffoldMessenger.of(context).showSnackBar(
-                      const SnackBar(
-                        content: Text(
-                          'Password changed. Sign in with your new password.',
-                        ),
+                    Text(roleLabels[widget.user['role']] ?? ''),
+                    const SizedBox(height: 5),
+                    Text(
+                      client ? 'Client' : 'Staff',
+                      style: const TextStyle(
+                        color: fieldGreen,
+                        fontWeight: FontWeight.bold,
                       ),
-                    );
-                    widget.onSignOut();
-                  },
-                  icon: const Icon(Icons.lock_reset_outlined),
-                  label: const Text('Change Password'),
+                    ),
+                  ],
                 ),
-                OutlinedButton.icon(
-                  onPressed: widget.onSignOut,
-                  icon: const Icon(Icons.logout),
-                  label: const Text(signOutLabel),
+              ),
+            ],
+          ),
+        ),
+      const SizedBox(height: 12),
+      Panel(
+        padding: EdgeInsets.zero,
+        child: Column(
+          children: [
+            ListTile(
+              leading: const Icon(Icons.badge_outlined, color: fieldGreen),
+              title: Text(kIsWeb ? textOf(widget.user, 'name') : 'My Profile'),
+              subtitle: Text(textOf(widget.user, 'email')),
+            ),
+            if (!kIsWeb) ...[
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(Icons.place_outlined, color: fieldGreen),
+                title: const Text('Work Zones'),
+                subtitle: Text(
+                  jobs
+                      .map((j) => textOf(j, 'location'))
+                      .where((s) => s.isNotEmpty)
+                      .toSet()
+                      .take(3)
+                      .join(', '),
                 ),
-              ],
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => setState(() => tab = 2),
+              ),
+              if (!client)
+                ListTile(
+                  leading: const Icon(
+                    Icons.cloud_upload_outlined,
+                    color: fieldGreen,
+                  ),
+                  title: const Text('Offline Drafts'),
+                  subtitle: const Text('Review and send saved work'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => setState(() {
+                    alertFilter = 'All';
+                    tab = 3;
+                  }),
+                ),
+              ListTile(
+                leading: const Icon(Icons.help_outline, color: fieldGreen),
+                title: const Text('Help & Support'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => showDialog<void>(
+                  context: context,
+                  builder: (ctx) => AlertDialog(
+                    title: const Text('Help & Support'),
+                    content: const Text(
+                      'For project access or sign-in assistance, contact your RMCS manager. Include your service request number when reporting an issue.',
+                    ),
+                    actions: [
+                      TextButton(
+                        onPressed: () => Navigator.pop(ctx),
+                        child: const Text('Close'),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+              ListTile(
+                leading: const Icon(Icons.info_outline, color: fieldGreen),
+                title: const Text('About RMCS'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => showAboutDialog(
+                  context: context,
+                  applicationName: 'RMCS',
+                  applicationVersion: '1.0.5',
+                  applicationIcon: const RmcsMark(),
+                ),
+              ),
+            ],
+            if (canManageAccounts) ...[
+              const Divider(height: 1),
+              ListTile(
+                leading: const Icon(
+                  Icons.manage_accounts_outlined,
+                  color: fieldGreen,
+                ),
+                title: const Text('User Accounts'),
+                trailing: const Icon(Icons.chevron_right),
+                onTap: () => Navigator.of(context).push<void>(
+                  MaterialPageRoute(
+                    builder: (_) => UserAccounts(api: widget.api),
+                  ),
+                ),
+              ),
+            ],
+            const Divider(height: 1),
+            ListTile(
+              leading: const Icon(Icons.lock_outline, color: fieldGreen),
+              title: const Text('Change Password'),
+              trailing: const Icon(Icons.chevron_right),
+              onTap: changeOwnPassword,
+            ),
+            const Divider(height: 1),
+            ListTile(
+              leading: const Icon(Icons.logout, color: Color(0xffac4434)),
+              title: const Text(signOutLabel),
+              onTap: widget.onSignOut,
             ),
           ],
         ),
@@ -2084,6 +2792,8 @@ class Panel extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Material(
     color: Colors.white,
+    elevation: kIsWeb ? 0 : 1.2,
+    shadowColor: const Color(0x38436a5a),
     clipBehavior: Clip.antiAlias,
     shape: RoundedRectangleBorder(
       borderRadius: BorderRadius.circular(13),
@@ -2094,6 +2804,119 @@ class Panel extends StatelessWidget {
       child: Padding(padding: padding, child: child),
     ),
   );
+}
+
+class RequestIdentity extends StatelessWidget {
+  const RequestIdentity({
+    super.key,
+    required this.row,
+    this.site = '',
+    this.navigable = false,
+    this.image,
+  });
+  final Data row;
+  final String site;
+  final bool navigable;
+  final Widget? image;
+  @override
+  Widget build(BuildContext context) {
+    final category = textOf(row, 'category');
+    final priority = textOf(row, 'priority');
+    return Row(
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(11),
+          child: SizedBox(
+            width: navigable ? 68 : 76,
+            height: navigable ? 74 : 80,
+            child:
+                image ??
+                DecoratedBox(
+                  decoration: const BoxDecoration(
+                    gradient: LinearGradient(
+                      begin: Alignment.topLeft,
+                      end: Alignment.bottomRight,
+                      colors: [Color(0xffe4f4d6), Color(0xffbfddd2)],
+                    ),
+                  ),
+                  child: Icon(
+                    categoryIcon(category),
+                    color: fieldGreen,
+                    size: 27,
+                  ),
+                ),
+          ),
+        ),
+        const SizedBox(width: 11),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Wrap(
+                spacing: 6,
+                runSpacing: 4,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    textOf(row, 'code'),
+                    style: const TextStyle(
+                      fontSize: 14,
+                      fontWeight: FontWeight.w800,
+                      color: ink,
+                    ),
+                  ),
+                  if (priority.isNotEmpty) PriorityTag(priority),
+                ],
+              ),
+              const SizedBox(height: 3),
+              Text(
+                textOf(row, 'title'),
+                style: const TextStyle(
+                  fontWeight: FontWeight.w800,
+                  color: fieldInk,
+                  fontSize: 16,
+                ),
+              ),
+              if (site.isNotEmpty)
+                Row(
+                  children: [
+                    const Icon(
+                      Icons.place_outlined,
+                      size: 14,
+                      color: fieldGreen,
+                    ),
+                    const SizedBox(width: 3),
+                    Expanded(
+                      child: Text(
+                        site,
+                        style: const TextStyle(fontSize: 12, color: muted),
+                      ),
+                    ),
+                  ],
+                ),
+              const SizedBox(height: 4),
+              Wrap(
+                spacing: 8,
+                children: [
+                  if (!navigable) StatusTag(row: row),
+                  if (row['overdue'] == true)
+                    const Text(
+                      'Overdue',
+                      style: TextStyle(
+                        color: Color(0xffa33b26),
+                        fontSize: 12,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+        if (navigable) const Icon(Icons.chevron_right, color: muted, size: 18),
+      ],
+    );
+  }
 }
 
 class StatusTag extends StatelessWidget {

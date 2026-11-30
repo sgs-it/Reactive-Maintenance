@@ -5,6 +5,8 @@ import 'package:image_picker_platform_interface/image_picker_platform_interface.
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:rmcs/api.dart';
+import 'package:rmcs/complaint.dart';
+import 'package:rmcs/field_draft.dart';
 import 'package:rmcs/forms.dart';
 
 class _Picker extends ImagePickerPlatform {
@@ -53,7 +55,150 @@ class _Api extends Api {
   }
 }
 
+class _ProjectApi extends Api {
+  Data? submitted;
+
+  @override
+  Future<Data> post(String path, Data data) async {
+    expect(path, 'jobs');
+    submitted = data;
+    return {'id': 'p1', 'code': data['job_code']};
+  }
+}
+
+class _IntakeApi extends Api {
+  Data? submitted;
+
+  @override
+  Future<Data> post(String path, Data data) async {
+    expect(path, 'complaints');
+    submitted = data;
+    return {'id': 'r1', 'code': 'RM-1'};
+  }
+}
+
 void main() {
+  testWidgets('A requester with no listed projects can submit by job code', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(390, 850));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final api = _IntakeApi();
+    addTearDown(api.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: EntryForm(
+          api: api,
+          createJob: false,
+          requester: 'Reporter',
+          jobs: const [],
+        ),
+      ),
+    );
+    for (final (label, value) in [
+      ('Project Job Code', 'P-042'),
+      ('Request Title', 'Broken pipe'),
+      ('Description', 'Spotted a leak at the entrance.'),
+    ]) {
+      await tester.enterText(find.widgetWithText(TextFormField, label), value);
+    }
+    final dueDate = find.text('Select Due Date');
+    await tester.ensureVisible(dueDate);
+    await tester.tap(dueDate);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('OK'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Create Service Request'));
+    await tester.pumpAndSettle();
+    expect(api.submitted, containsPair('job_code', 'P-042'));
+    expect(api.submitted?.containsKey('job_id'), isFalse);
+  });
+
+  testWidgets('Engineer can select a supervisor and worker in one assignment', (
+    tester,
+  ) async {
+    final api = _AssignmentApi();
+    addTearDown(api.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: ActionForm(
+            api: api,
+            id: 'r1',
+            action: 'assign',
+            draft: FieldDraft('assignment-test'),
+            initialProgress: 0,
+            engineerAssignment: true,
+            staff: const [
+              {'id': 's1', 'name': 'Lead Supervisor', 'role': 'supervisor'},
+              {'id': 'w1', 'name': 'Field Worker', 'role': 'foreman'},
+            ],
+          ),
+        ),
+      ),
+    );
+    final pickers = find.byType(DropdownButtonFormField<String>);
+    await tester.tap(pickers.at(0));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Lead Supervisor').last);
+    await tester.pumpAndSettle();
+    await tester.tap(pickers.at(1));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Field Worker').last);
+    await tester.pumpAndSettle();
+    await tester.tap(find.widgetWithText(FilledButton, 'Assign Request'));
+    await tester.pumpAndSettle();
+    expect(api.submitted, containsPair('assigned_to', 's1'));
+    expect(api.submitted, containsPair('worker_id', 'w1'));
+  });
+  testWidgets('Project creation requires a job code and a region for Other', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(390, 850));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final api = _ProjectApi();
+    addTearDown(api.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: EntryForm(
+            api: api,
+            createJob: true,
+            requester: 'Manager',
+            jobs: const [],
+          ),
+        ),
+      ),
+    );
+
+    Finder field(String name) => find.widgetWithText(TextFormField, name);
+    expect(field('Emirate or Region'), findsNothing);
+    await tester.enterText(field('Project Name'), 'North Park');
+    await tester.enterText(field('Location'), 'Park Road');
+    await tester.enterText(field('Client Organization'), 'Park Owner');
+    await tester.tap(find.text('Dubai'));
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Other').last);
+    await tester.tap(find.text('Other').last);
+    await tester.pumpAndSettle();
+    expect(field('Emirate or Region'), findsOneWidget);
+
+    await tester.tap(find.text('Create Project'));
+    await tester.pumpAndSettle();
+    expect(find.text('Enter Job Code.'), findsOneWidget);
+    expect(find.text('Enter Emirate or Region.'), findsOneWidget);
+    expect(api.submitted, isNull);
+    await tester.ensureVisible(field('Job Code'));
+    await tester.enterText(field('Job Code'), 'IP-042');
+    await tester.ensureVisible(field('Emirate or Region'));
+    await tester.enterText(field('Emirate or Region'), 'Kerala');
+    await tester.tap(find.text('Create Project'));
+    await tester.pumpAndSettle();
+    expect(api.submitted, containsPair('job_code', 'IP-042'));
+    expect(api.submitted, containsPair('emirate', 'Other'));
+    expect(api.submitted, containsPair('other_emirate', 'Kerala'));
+  });
+
   testWidgets(
     'Inline attachment retries the same upload on the saved request',
     (tester) async {
@@ -199,5 +344,16 @@ void main() {
       expect(find.text('Fence repair'), findsOneWidget);
       expect(tester.takeException(), isNull);
     });
+  }
+}
+
+class _AssignmentApi extends Api {
+  Data? submitted;
+
+  @override
+  Future<Data> post(String path, Data data) async {
+    expect(path, 'complaints/r1/actions');
+    submitted = data;
+    return {};
   }
 }

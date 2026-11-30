@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 import 'package:image_picker/image_picker.dart';
 import 'api.dart';
 import 'forms.dart';
+import 'field_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'field_draft.dart';
 import 'main.dart';
 import 'workspace.dart';
@@ -46,6 +48,8 @@ class ComplaintPage extends StatefulWidget {
     this.related = const [],
     this.onOpen,
     this.embedded = false,
+    this.photosFirst = false,
+    this.jobView = false,
     this.onChanged,
   });
   final Api api;
@@ -55,6 +59,8 @@ class ComplaintPage extends StatefulWidget {
   final List<Data> related;
   final ValueChanged<Data>? onOpen;
   final bool embedded;
+  final bool photosFirst;
+  final bool jobView;
   final VoidCallback? onChanged;
   @override
   State<ComplaintPage> createState() => _ComplaintPageState();
@@ -72,6 +78,7 @@ class _ComplaintPageState extends State<ComplaintPage> {
   String get role => widget.user['role'] as String;
   bool get client => role == 'client';
   bool get reviewer => ['supervisor', 'engineer', 'manager'].contains(role);
+  bool get canWrite => widget.job['can_write'] != false;
 
   @override
   void initState() {
@@ -123,8 +130,10 @@ class _ComplaintPageState extends State<ComplaintPage> {
   }
 
   List<String> get actions {
-    if (client || detail == null) return [];
+    if (client || !canWrite || detail == null) return [];
     final mine = row['assigned_to'] == widget.user['id'];
+    final supervising =
+        (row['supervisor_id'] ?? row['assigned_to']) == widget.user['id'];
     final status = textOf(row, 'status');
     return [
       if (mine &&
@@ -132,7 +141,7 @@ class _ComplaintPageState extends State<ComplaintPage> {
           ['assigned', 'on_hold', 'rework'].contains(status))
         'start',
       if (mine && status == 'in_progress') ...['update', 'submit', 'hold'],
-      if ((role == 'engineer' || (role == 'supervisor' && mine)) &&
+      if ((role == 'engineer' || (role == 'supervisor' && supervising)) &&
           [
             'open',
             'assigned',
@@ -161,14 +170,19 @@ class _ComplaintPageState extends State<ComplaintPage> {
         api: widget.api,
         id: id,
         action: action,
+        request: row,
+        cover: coverPhoto(),
+        attachPhoto: linked ? () => addPhoto(stage: 'Progress') : null,
         draft: draft(action),
-        staff: records(detail ?? {}, 'staff')
-            .where(
-              (person) =>
-                  person['role'] ==
-                  (role == 'engineer' ? 'supervisor' : 'foreman'),
-            )
-            .toList(),
+        staff: records(detail ?? {}, 'staff'),
+        engineerAssignment: role == 'engineer',
+        history: records(detail ?? {}, 'history'),
+        completionPhotos: records(
+          detail ?? {},
+          'photos',
+        ).where((photo) => photo['stage'] == 'After').toList(),
+        photoLoader: photoBytes,
+        currentSupervisor: row['supervisor_id'] as String?,
         initialProgress: row['progress'] as int? ?? 0,
       ),
     );
@@ -185,11 +199,17 @@ class _ComplaintPageState extends State<ComplaintPage> {
     }
   }
 
-  Future<void> addPhoto() async {
+  Future<void> addPhoto({String stage = "Before"}) async {
     final changed = await showDialog<bool>(
       context: context,
-      builder: (_) =>
-          UploadForm(api: widget.api, id: id, draft: draft("photo")),
+      builder: (_) => UploadForm(
+        api: widget.api,
+        id: id,
+        request: row,
+        draft: draft("photo"),
+        initialStage: stage,
+        cover: coverPhoto(),
+      ),
     );
     if (changed == false && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -804,8 +824,164 @@ class _ComplaintPageState extends State<ComplaintPage> {
     );
   }
 
+  Future<Uint8List> photoBytes(Data photo) {
+    final key = photo['id'] as String;
+    return previews.putIfAbsent(key, () => widget.api.photo(key));
+  }
+
+  Widget? coverPhoto() {
+    final photo = records(detail ?? {}, 'photos').firstOrNull;
+    if (photo == null) return null;
+    return FutureBuilder<Uint8List>(
+      future: photoBytes(photo),
+      builder: (_, state) {
+        if (state.hasData) {
+          return Image.memory(
+            state.data!,
+            fit: BoxFit.cover,
+            cacheWidth: 160,
+            errorBuilder: (_, _, _) =>
+                const Icon(Icons.image_not_supported_outlined),
+          );
+        }
+        return const ColoredBox(
+          color: Color(0xffdfede4),
+          child: Icon(Icons.photo_outlined, color: fieldGreen),
+        );
+      },
+    );
+  }
+
+  Future<void> openJob() async {
+    await Navigator.push<void>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => ComplaintPage(
+          api: widget.api,
+          user: widget.user,
+          complaint: row,
+          job: widget.job,
+          jobView: true,
+        ),
+      ),
+    );
+    if (mounted) await load(full: true);
+  }
+
+  Widget jobInformation() {
+    final history = records(detail ?? {}, 'assignments').toList()
+      ..sort(
+        (a, b) => textOf(b, 'created_at').compareTo(textOf(a, 'created_at')),
+      );
+    final last = history.firstOrNull;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        const DetailTitle(Icons.work_outline, 'Job Information'),
+        const SizedBox(height: 10),
+        Panel(
+          child: Column(
+            children: [
+              FieldFact(
+                Icons.person_outline,
+                'Assigned To',
+                textOf(row, 'assignee', 'Unassigned'),
+              ),
+              if (last != null) ...[
+                FieldFact(
+                  Icons.badge_outlined,
+                  'Assigned By',
+                  textOf(last, 'actor'),
+                ),
+                FieldFact(
+                  Icons.event_outlined,
+                  'Assigned On',
+                  uaeTimestamp(last['created_at']),
+                ),
+              ],
+              FieldFact(
+                Icons.warning_amber,
+                'Priority',
+                textOf(row, 'priority'),
+              ),
+              FieldFact(
+                Icons.track_changes,
+                'Target Completion',
+                textOf(row, 'due_on'),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 12),
+        Panel(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const DetailTitle(Icons.assignment_outlined, 'Scope of Work'),
+              const SizedBox(height: 10),
+              Text(
+                textOf(row, 'required_action').isEmpty
+                    ? textOf(row, 'description')
+                    : textOf(row, 'required_action'),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
   Widget nativeDetails() => Scaffold(
-    appBar: AppBar(title: const Text('Request Details')),
+    appBar: AppBar(
+      title: Text(widget.jobView ? 'Job Details' : 'Service Details'),
+      actions: [
+        if (!client && !widget.jobView)
+          PopupMenuButton<String>(
+            tooltip: 'Service actions',
+            onSelected: (_) => openJob(),
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'job', child: Text('Job Details')),
+            ],
+          ),
+      ],
+    ),
+    bottomNavigationBar: actions.isEmpty
+        ? null
+        : Material(
+            color: Colors.white,
+            child: SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 14,
+                  vertical: 8,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: FilledButton.icon(
+                        onPressed: () => openAction(actions.first),
+                        icon: const Icon(Icons.arrow_forward_rounded, size: 19),
+                        label: Text(actionLabels[actions.first]!),
+                      ),
+                    ),
+                    if (actions.length > 1)
+                      PopupMenuButton<String>(
+                        tooltip: 'More request actions',
+                        onSelected: openAction,
+                        itemBuilder: (_) => [
+                          for (final action in actions.skip(1))
+                            PopupMenuItem(
+                              value: action,
+                              child: Text(actionLabels[action]!),
+                            ),
+                        ],
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ),
     body: ListView(
       padding: const EdgeInsets.fromLTRB(16, 16, 16, 26),
       children: [
@@ -816,64 +992,18 @@ class _ComplaintPageState extends State<ComplaintPage> {
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
                 Panel(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Wrap(
-                        spacing: 9,
-                        runSpacing: 7,
-                        crossAxisAlignment: WrapCrossAlignment.center,
-                        children: [
-                          Icon(
-                            categoryIcon(textOf(row, 'category')),
-                            size: 21,
-                            color: green,
-                          ),
-                          Text(
-                            textOf(row, 'code'),
-                            style: const TextStyle(
-                              color: muted,
-                              fontWeight: FontWeight.w800,
-                            ),
-                          ),
-                          StatusTag(row: row),
-                          if (row['priority'] != null)
-                            Text(
-                              '${row['priority']} priority',
-                              style: const TextStyle(
-                                fontSize: 12,
-                                color: muted,
-                              ),
-                            ),
-                          if (row['overdue'] == true)
-                            const Text(
-                              'Overdue',
-                              style: TextStyle(
-                                color: Color(0xffa52b24),
-                                fontWeight: FontWeight.bold,
-                              ),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 10),
-                      Text(
-                        textOf(row, 'title'),
-                        style: const TextStyle(
-                          fontSize: 26,
-                          fontWeight: FontWeight.w800,
-                          letterSpacing: -.5,
-                        ),
-                      ),
-                      const SizedBox(height: 6),
-                      Text(
-                        '${widget.job['site']} · ${widget.job['location']}',
-                        style: const TextStyle(color: muted),
-                      ),
-                    ],
+                  child: RequestIdentity(
+                    row: row,
+                    site: textOf(widget.job, 'site'),
+                    image: coverPhoto(),
                   ),
                 ),
                 const SizedBox(height: 12),
                 if (loading) const LinearProgressIndicator(),
+                if (widget.photosFirst && detail != null) ...[
+                  gallery(),
+                  const SizedBox(height: 12),
+                ],
                 if (error != null)
                   Panel(
                     child: Row(
@@ -886,67 +1016,162 @@ class _ComplaintPageState extends State<ComplaintPage> {
                       ],
                     ),
                   ),
-                if (actions.isNotEmpty) ...[
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      for (final (index, action) in actions.indexed)
-                        if (index == 0)
-                          FilledButton(
-                            onPressed: () => openAction(action),
-                            child: Text(actionLabels[action]!),
-                          )
-                        else
-                          OutlinedButton(
-                            onPressed: () => openAction(action),
-                            child: Text(actionLabels[action]!),
+                if (widget.jobView)
+                  jobInformation()
+                else ...[
+                  const DetailTitle(
+                    Icons.description_outlined,
+                    'Service Information',
+                  ),
+                  const SizedBox(height: 8),
+                  Panel(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        if (!client)
+                          FieldFact(
+                            Icons.people_outline,
+                            'Reported By',
+                            textOf(row, 'reported_by'),
                           ),
-                    ],
+                        FieldFact(
+                          Icons.event_outlined,
+                          'Reported On',
+                          uaeTimestamp(row['received_at']),
+                        ),
+                        if (!client)
+                          FieldFact(
+                            Icons.description_outlined,
+                            'Description',
+                            textOf(row, 'description'),
+                          ),
+                        ExpansionTile(
+                          title: const Text('More service information'),
+                          children: [
+                            info('Category', textOf(row, 'category')),
+
+                            if (!client) ...[
+                              repairHistory(),
+
+                              info(
+                                'Assigned To',
+                                textOf(row, 'assignee', 'Unassigned'),
+                              ),
+                              info('Due Date (UAE)', textOf(row, 'due_on')),
+
+                              info(
+                                'Required Action',
+                                textOf(row, 'required_action'),
+                              ),
+                              workProgress(),
+                              if (resolved(row))
+                                info('Resolution', textOf(row, 'resolution')),
+                            ],
+                            if (resolved(row))
+                              info('Closed', uaeTimestamp(row['closed_at'])),
+                            info(
+                              resolved(row) ? 'Resolution days' : 'Days open',
+                              textOf(row, 'days_open'),
+                            ),
+                          ],
+                        ),
+                      ],
+                    ),
                   ),
                   const SizedBox(height: 12),
-                ],
-                Panel(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      const Text(
-                        'Request Information',
-                        style: TextStyle(
-                          fontSize: 17,
-                          fontWeight: FontWeight.w800,
+                  Panel(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        const DetailTitle(Icons.place_outlined, 'Location'),
+                        const SizedBox(height: 6),
+                        Text(
+                          [
+                                widget.job['site'],
+                                widget.job['location'],
+                                widget.job['emirate'],
+                              ]
+                              .whereType<String>()
+                              .where((x) => x.isNotEmpty)
+                              .join(' · '),
                         ),
-                      ),
-                      const SizedBox(height: 9),
-                      info('Category', textOf(row, 'category')),
-                      info('Received', uaeTimestamp(row['received_at'])),
-                      if (!client) ...[
-                        repairHistory(),
-                        info('Requested By', textOf(row, 'reported_by')),
-                        info(
-                          'Assigned To',
-                          textOf(row, 'assignee', 'Unassigned'),
-                        ),
-                        info('Due Date (UAE)', textOf(row, 'due_on')),
-                        info('Description', textOf(row, 'description')),
-                        info('Required Action', textOf(row, 'required_action')),
-                        workProgress(),
-                        if (resolved(row))
-                          info('Resolution', textOf(row, 'resolution')),
+                        const SizedBox(height: 10),
+                        if (textOf(widget.job, 'location').isNotEmpty ||
+                            textOf(widget.job, 'site').isNotEmpty)
+                          InkWell(
+                            onTap: () async {
+                              final query =
+                                  [
+                                        widget.job['site'],
+                                        widget.job['location'],
+                                        widget.job['emirate'],
+                                      ]
+                                      .whereType<String>()
+                                      .where((x) => x.isNotEmpty)
+                                      .join(', ');
+                              try {
+                                if (await launchUrl(
+                                  Uri.https('www.google.com', '/maps/search/', {
+                                    'api': '1',
+                                    'query': query,
+                                  }),
+                                  mode: LaunchMode.externalApplication,
+                                )) {
+                                  return;
+                                }
+                              } catch (_) {}
+                              if (mounted) {
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('Could not open Maps.'),
+                                  ),
+                                );
+                              }
+                            },
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.circular(10),
+                              child: Stack(
+                                alignment: Alignment.bottomRight,
+                                children: [
+                                  Image.asset(
+                                    'assets/location-map.jpg',
+                                    width: double.infinity,
+                                    height: 85,
+                                    fit: BoxFit.cover,
+                                    excludeFromSemantics: true,
+                                  ),
+                                  const ColoredBox(
+                                    color: Colors.white,
+                                    child: Padding(
+                                      padding: EdgeInsets.all(5),
+                                      child: Text(
+                                        'Find site on map ↗',
+                                        style: TextStyle(
+                                          fontSize: 12,
+                                          color: fieldGreen,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ),
                       ],
-                      if (resolved(row))
-                        info('Closed', uaeTimestamp(row['closed_at'])),
-                      info(
-                        resolved(row) ? 'Resolution days' : 'Days open',
-                        textOf(row, 'days_open'),
-                      ),
-                    ],
+                    ),
                   ),
-                ),
-                const SizedBox(height: 12),
+                  const SizedBox(height: 12),
+                  if (!client)
+                    ListTile(
+                      title: const Text('Job Details'),
+                      leading: const Icon(Icons.work_outline),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: openJob,
+                    ),
+                ],
                 assignmentTracking(),
                 const SizedBox(height: 12),
-                gallery(),
+                if (!widget.photosFirst) gallery(),
                 if (!client && detail != null) ...[
                   const SizedBox(height: 12),
                   Panel(
@@ -1023,19 +1248,35 @@ class _ComplaintPageState extends State<ComplaintPage> {
           style: TextStyle(fontSize: 17, fontWeight: FontWeight.w800),
         ),
         Text(responsibilityLabel(row)),
+        if (!client && row['supervisor'] != null)
+          info('Supervisor', textOf(row, 'supervisor')),
+        if (!client && row['worker'] != null)
+          info('Worker', textOf(row, 'worker')),
         for (final event in records(detail ?? {}, 'assignments'))
-          ListTile(
-            contentPadding: EdgeInsets.zero,
-            title: Text(
-              event['assignment'] == null
-                  ? "${event['actor']} assigned this request · recipient not recorded"
-                  : "${event['assignment']['from_name']} (${roleLabels[event['assignment']['from_role']]}) → ${event['assignment']['to_name']} (${roleLabels[event['assignment']['to_role']]})",
-            ),
-            subtitle: Text(uaeTimestamp(event['created_at'])),
-          ),
+          assignmentEvent(event),
       ],
     ),
   );
+
+  Widget assignmentEvent(Data event) {
+    final assignment = event['assignment'] as Data?;
+    return ListTile(
+      contentPadding: EdgeInsets.zero,
+      title: Text(
+        assignment == null
+            ? "${event['actor']} assigned this request · recipient not recorded"
+            : "${assignment['from_name']} (${roleLabels[assignment['from_role']]}) → ${assignment['to_name']} (${roleLabels[assignment['to_role']]})",
+      ),
+      subtitle: Text(
+        [
+          uaeTimestamp(event['created_at']),
+          if (assignment?['previous_name'] != null)
+            "Previous assignee: ${assignment!['previous_name']}",
+          if (textOf(event, 'remarks').isNotEmpty) textOf(event, 'remarks'),
+        ].join('\n'),
+      ),
+    );
+  }
 
   Widget gallery() {
     final photos = records(detail ?? {}, 'photos')
@@ -1059,7 +1300,7 @@ class _ComplaintPageState extends State<ComplaintPage> {
                 ),
               ),
             ),
-            if (!client && linked && !resolved(row))
+            if (!client && canWrite && linked && !resolved(row))
               TextButton.icon(
                 onPressed: addPhoto,
                 icon: const Icon(Icons.add_a_photo_outlined),
@@ -1211,6 +1452,36 @@ String uaeTimestamp(Object? input) {
   return '${stamp.substring(0, 10)} · ${stamp.substring(11, 16)} UAE';
 }
 
+class _FieldDialog extends StatelessWidget {
+  const _FieldDialog({
+    required this.title,
+    required this.content,
+    required this.actions,
+    this.request,
+    this.cover,
+    required this.busy,
+  });
+  final String title;
+  final Widget? cover;
+  final Data? request;
+  final Widget content;
+  final List<Widget> actions;
+  final bool busy;
+
+  @override
+  Widget build(BuildContext context) => FieldForm(
+    title: Text(title),
+    content: content,
+    busy: busy,
+    actions: actions,
+    header: request == null
+        ? null
+        : Panel(
+            child: RequestIdentity(row: request!, image: cover),
+          ),
+  );
+}
+
 class ActionForm extends StatefulWidget {
   const ActionForm({
     super.key,
@@ -1220,6 +1491,14 @@ class ActionForm extends StatefulWidget {
     required this.staff,
     required this.initialProgress,
     required this.draft,
+    this.engineerAssignment = false,
+    this.currentSupervisor,
+    this.history = const [],
+    this.completionPhotos = const [],
+    this.photoLoader,
+    this.request,
+    this.cover,
+    this.attachPhoto,
   });
   final Api api;
   final String id;
@@ -1227,13 +1506,23 @@ class ActionForm extends StatefulWidget {
   final List<Data> staff;
   final FieldDraft draft;
   final int initialProgress;
+  final bool engineerAssignment;
+  final String? currentSupervisor;
+  final List<Data> history, completionPhotos;
+  final Future<Uint8List> Function(Data)? photoLoader;
+  final Data? request;
+  final Widget? cover;
+  final Future<void> Function()? attachPhoto;
   @override
   State<ActionForm> createState() => _ActionFormState();
 }
 
 class _ActionFormState extends State<ActionForm> {
   final remarks = TextEditingController();
+  bool revision = false;
+  String get currentAction => revision ? 'rework' : widget.action;
   String? assigned;
+  String? worker;
   String? error;
   late int progress = widget.initialProgress;
   bool saving = true;
@@ -1241,7 +1530,15 @@ class _ActionFormState extends State<ActionForm> {
   @override
   void initState() {
     super.initState();
-    if (widget.action == 'update') {
+    if (widget.engineerAssignment &&
+        widget.staff.any(
+          (person) =>
+              person['id'] == widget.currentSupervisor &&
+              person['role'] == 'supervisor',
+        )) {
+      assigned = widget.currentSupervisor;
+    }
+    if (currentAction == 'update') {
       restore();
     } else {
       saving = false;
@@ -1279,7 +1576,7 @@ class _ActionFormState extends State<ActionForm> {
   }
 
   bool get requiresRemarks =>
-      ['update', 'hold', 'rework', 'close', 'reopen'].contains(widget.action);
+      ['update', 'hold', 'rework', 'close', 'reopen'].contains(currentAction);
 
   @override
   void dispose() {
@@ -1290,9 +1587,9 @@ class _ActionFormState extends State<ActionForm> {
   Future<void> submit() async {
     if (saving) return;
     if ((requiresRemarks && remarks.text.trim().isEmpty) ||
-        (widget.action == 'assign' && assigned == null)) {
+        (currentAction == 'assign' && assigned == null)) {
       setState(
-        () => error = widget.action == 'assign'
+        () => error = currentAction == 'assign'
             ? 'Choose a staff member.'
             : 'Enter your remarks.',
       );
@@ -1304,12 +1601,14 @@ class _ActionFormState extends State<ActionForm> {
     });
     try {
       await widget.api.post('complaints/${widget.id}/actions', {
-        'action': widget.action,
+        'action': currentAction,
         'remarks': remarks.text,
-        if (widget.action == 'assign') 'assigned_to': assigned,
-        if (widget.action == 'update') 'progress': progress,
+        if (currentAction == 'assign') 'assigned_to': assigned,
+        if (currentAction == 'assign' && worker != null && worker!.isNotEmpty)
+          'worker_id': worker,
+        if (currentAction == 'update') 'progress': progress,
       });
-      if (widget.action == 'update') {
+      if (currentAction == 'update') {
         try {
           await widget.draft.remove();
         } catch (_) {
@@ -1335,84 +1634,317 @@ class _ActionFormState extends State<ActionForm> {
     }
   }
 
+  bool get review => currentAction == 'verify' || currentAction == 'close';
+  Widget reviewSummary() {
+    final row = widget.request ?? {};
+    final verifying = currentAction == 'verify';
+    final relevant =
+        widget.history
+            .where(
+              (event) => verifying
+                  ? ['submit', 'update'].contains(event['action'])
+                  : event['action'] == 'verify',
+            )
+            .toList()
+          ..sort(
+            (a, b) =>
+                textOf(b, 'created_at').compareTo(textOf(a, 'created_at')),
+          );
+    final last = relevant.firstOrNull;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        DetailTitle(
+          Icons.fact_check_outlined,
+          verifying ? 'Work summary' : 'Closure summary',
+        ),
+        FieldFact(
+          Icons.check_circle_outline,
+          'Work Status',
+          widget.initialProgress == 100
+              ? 'Completed'
+              : statusLabels[row['status']] ?? '',
+        ),
+        if (!verifying && last != null)
+          FieldFact(
+            Icons.verified_outlined,
+            'Verified By',
+            textOf(last, 'actor'),
+          ),
+        if (last != null) ...[
+          FieldFact(
+            Icons.event_outlined,
+            verifying ? 'Completed On' : 'Verified On',
+            uaeTimestamp(last['created_at']),
+          ),
+          if (verifying)
+            FieldFact(
+              Icons.person_outline,
+              'Executed By',
+              textOf(last, 'actor'),
+            ),
+          FieldFact(Icons.article_outlined, 'Remarks', textOf(last, 'remarks')),
+        ],
+        const Divider(),
+        const Text(
+          'Completion photos',
+          style: TextStyle(fontWeight: FontWeight.w700),
+        ),
+        const SizedBox(height: 7),
+        if (widget.completionPhotos.isEmpty)
+          const Text(
+            'No after photos attached.',
+            style: TextStyle(color: muted),
+          )
+        else
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final photo in widget.completionPhotos)
+                FutureBuilder<Uint8List>(
+                  future: widget.photoLoader?.call(photo),
+                  builder: (_, result) => ClipRRect(
+                    borderRadius: BorderRadius.circular(9),
+                    child: SizedBox(
+                      width: 78,
+                      height: 72,
+                      child: result.hasData
+                          ? InkWell(
+                              onTap: () => showDialog<void>(
+                                context: context,
+                                builder: (_) => Dialog(
+                                  child: InteractiveViewer(
+                                    child: Image.memory(result.data!),
+                                  ),
+                                ),
+                              ),
+                              child: Image.memory(
+                                result.data!,
+                                fit: BoxFit.cover,
+                                cacheWidth: 200,
+                              ),
+                            )
+                          : const Icon(Icons.photo_outlined),
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        const SizedBox(height: 14),
+      ],
+    );
+  }
+
   @override
   Widget build(BuildContext context) => PopScope(
     canPop: !saving,
-    child: AlertDialog(
-      scrollable: true,
-      title: Text(actionLabels[widget.action]!),
+    child: _FieldDialog(
+      request: widget.request,
+      cover: widget.cover,
+      busy: saving,
+      title: !kIsWeb && review
+          ? (currentAction == 'verify'
+                ? 'Supervisor Verification'
+                : 'Engineer Closure Approval')
+          : currentAction == 'assign'
+          ? (widget.engineerAssignment
+                ? 'Assign Supervisor and Worker'
+                : 'Assign or Change Worker')
+          : currentAction == "update"
+          ? "Update Work Status"
+          : actionLabels[currentAction]!,
       content: SizedBox(
         width: 430,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (widget.action == 'assign') ...[
-              if (widget.staff.isEmpty)
-                const Text('No eligible assignee has access to this project.'),
-              DropdownButtonFormField<String>(
-                initialValue: assigned,
-                isExpanded: true,
-                decoration: const InputDecoration(labelText: 'Assign To'),
-                items: [
-                  for (final person in widget.staff)
-                    DropdownMenuItem(
-                      value: person['id'] as String,
-                      child: Text(
-                        '${person['name']} · ${roleLabels[person['role']]}',
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                    ),
-                ],
+            if (!kIsWeb && review) reviewSummary(),
+            if (currentAction == 'assign') ...[
+              assigneePicker(
+                label: widget.engineerAssignment ? 'Supervisor' : 'Worker',
+                role: widget.engineerAssignment ? 'supervisor' : 'foreman',
+                selected: assigned,
                 onChanged: (value) => setState(() => assigned = value),
               ),
               const SizedBox(height: 12),
+              if (widget.engineerAssignment) ...[
+                assigneePicker(
+                  label: 'Worker (optional)',
+                  role: 'foreman',
+                  selected: worker,
+                  optional: true,
+                  onChanged: (value) => setState(() => worker = value),
+                ),
+                const SizedBox(height: 12),
+              ],
             ],
-            if (widget.action == 'update') ...[
-              Text('Progress · $progress%'),
+            if (currentAction == 'update') ...[
+              DropdownButtonFormField<bool>(
+                key: ValueKey(progress == 100),
+                initialValue: progress == 100,
+                decoration: const InputDecoration(labelText: 'Work Status'),
+                items: const [
+                  DropdownMenuItem(value: false, child: Text('In Progress')),
+                  DropdownMenuItem(value: true, child: Text('Completed')),
+                ],
+                onChanged: saving
+                    ? null
+                    : (v) => setState(
+                        () => progress = v == true
+                            ? 100
+                            : widget.initialProgress.clamp(0, 99),
+                      ),
+              ),
+              const SizedBox(height: 14),
+              Row(
+                children: [
+                  const Expanded(
+                    child: Text(
+                      'Work progress',
+                      style: TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                  ),
+                  Text(
+                    '$progress%',
+                    style: const TextStyle(
+                      color: fieldGreen,
+                      fontWeight: FontWeight.w800,
+                    ),
+                  ),
+                ],
+              ),
               Slider(
                 value: progress.toDouble(),
                 min: 0,
                 max: 100,
                 divisions: 100,
                 label: '$progress%',
-                onChanged: (value) => setState(() => progress = value.round()),
+                onChanged: saving
+                    ? null
+                    : (value) => setState(() => progress = value.round()),
               ),
+              if (progress == 100)
+                const Text(
+                  'Saving 100% sends this request for verification and locks progress edits.',
+                ),
             ],
             TextField(
               controller: remarks,
               maxLength: 2000,
               maxLines: 3,
               decoration: InputDecoration(
-                labelText: widget.action == 'close'
+                labelText: currentAction == 'close'
                     ? 'Resolution Notes'
                     : requiresRemarks
                     ? 'Remarks'
                     : 'Remarks (optional)',
               ),
             ),
+            if (currentAction == 'update' && widget.attachPhoto != null)
+              OutlinedButton.icon(
+                onPressed: saving ? null : widget.attachPhoto,
+                icon: const Icon(Icons.add_photo_alternate_outlined),
+                label: const Text('Attach Photos (Optional)'),
+              ),
+            if (currentAction == 'close')
+              const Card(
+                color: Color(0xffe4f5df),
+                child: ListTile(
+                  leading: Icon(Icons.check_circle_outline, color: fieldGreen),
+                  title: Text('Approve closure of this request?'),
+                  subtitle: Text(
+                    'This will close the job and update its status to Closed.',
+                  ),
+                ),
+              ),
             if (error != null)
               Text(error!, style: const TextStyle(color: Color(0xffa52b24))),
           ],
         ),
       ),
       actions: [
-        if (widget.action == 'update')
+        if (currentAction == 'update')
           TextButton(
             onPressed: saving ? null : saveDraft,
             child: const Text('Save Draft'),
           ),
         TextButton(
-          onPressed: saving ? null : () => Navigator.pop(context),
-          child: const Text('Cancel'),
+          onPressed: saving
+              ? null
+              : currentAction == 'verify'
+              ? () => setState(() {
+                  revision = true;
+                  error = null;
+                })
+              : () => Navigator.pop(context),
+          child: Text(
+            currentAction == 'verify'
+                ? 'Request Revision'
+                : currentAction == 'close'
+                ? 'Review'
+                : 'Cancel',
+          ),
         ),
         FilledButton(
           onPressed: saving ? null : submit,
-          child: Text(saving ? 'Saving…' : actionLabels[widget.action]!),
+          child: Text(
+            saving
+                ? 'Saving…'
+                : currentAction == 'update' && progress == 100
+                ? 'Submit for Verification'
+                : currentAction == 'close'
+                ? 'Approve Closure'
+                : currentAction == 'update'
+                ? 'Save Update'
+                : actionLabels[currentAction]!,
+          ),
         ),
       ],
     ),
   );
+
+  Widget assigneePicker({
+    required String label,
+    required String role,
+    required String? selected,
+    required ValueChanged<String?> onChanged,
+    bool optional = false,
+  }) {
+    final people = widget.staff
+        .where((person) => person['role'] == role)
+        .toList();
+    return DropdownButtonFormField<String>(
+      initialValue: selected,
+      isExpanded: true,
+      decoration: InputDecoration(
+        labelText: label,
+        helperText: people.isEmpty
+            ? 'No eligible staff have project access.'
+            : optional
+            ? 'Leave blank to keep the current worker or let the supervisor assign one.'
+            : null,
+        helperMaxLines: 3,
+      ),
+      items: [
+        if (optional)
+          const DropdownMenuItem(
+            value: '',
+            child: Text('Leave worker unchanged'),
+          ),
+        for (final person in people)
+          DropdownMenuItem(
+            value: person['id'] as String,
+            child: Text(
+              textOf(person, 'name'),
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+      ],
+      onChanged: saving || people.isEmpty ? null : onChanged,
+    );
+  }
 }
 
 class UploadForm extends StatefulWidget {
@@ -1422,8 +1954,14 @@ class UploadForm extends StatefulWidget {
     required this.id,
     required this.draft,
     this.projectName,
+    this.request,
+    this.cover,
+    this.initialStage = "Before",
   });
   final String? projectName;
+  final Data? request;
+  final Widget? cover;
+  final String initialStage;
   final FieldDraft draft;
   final Api api;
   final String id;
@@ -1432,121 +1970,125 @@ class UploadForm extends StatefulWidget {
 }
 
 class _UploadFormState extends State<UploadForm> {
-  String stage = 'Before';
-  XFile? image;
-  String? requestId;
+  late String stage = widget.initialStage;
+  final List<Map<String, dynamic>> selected = [];
   String? error;
-  bool busy = true;
-  bool uploading = false;
+  bool busy = true, uploading = false;
+  String newReference() {
+    final random = Random.secure();
+    return List.generate(
+      24,
+      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
+    ).join();
+  }
+
   @override
   void initState() {
     super.initState();
-    restore();
+    loadDraft();
   }
 
   Future<void> restore() async {
     try {
       final saved = await widget.draft.read();
-      if (!mounted) return;
-      if (saved != null) {
-        stage = saved['stage'] as String;
-        requestId = saved['reference'] as String?;
-        image = XFile.fromData(
-          saved['bytes'] as Uint8List,
-          name: saved['name'] as String,
-          mimeType: saved['mime'] as String,
-        );
+      if (!mounted || saved == null) return;
+      stage = saved['stage'] as String;
+      final list = saved['photos'] as List? ?? [saved];
+      for (final item in list) {
+        final photo = Map<String, dynamic>.from(item as Map);
+        photo['reference'] ??= newReference();
+        selected.add(photo);
       }
     } catch (_) {
-      error = 'Could not read the saved photo.';
+      error = 'Could not read the saved photo draft.';
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> loadDraft() async {
+    try {
+      await restore();
     } finally {
       if (mounted) setState(() => busy = false);
     }
   }
 
   Future<void> pick(ImageSource source) async {
+    setState(() => busy = true);
     try {
-      final file = await ImagePicker().pickImage(
-        source: source,
-        maxWidth: 2200,
-        imageQuality: 85,
-      );
-      if (mounted && file != null) {
-        setState(() {
-          image = file;
-          requestId = null;
-          error = null;
+      final files = source == ImageSource.gallery && !kIsWeb
+          ? await ImagePicker().pickMultiImage(maxWidth: 2200, imageQuality: 85)
+          : [
+              await ImagePicker().pickImage(
+                source: source,
+                maxWidth: 2200,
+                imageQuality: 85,
+              ),
+            ].whereType<XFile>().toList();
+      for (final file in files) {
+        if (await file.length() > 10 * 1024 * 1024) {
+          throw const ApiException('Choose photos under 10 MB each.', 413);
+        }
+        final mime =
+            file.mimeType ??
+            (file.name.toLowerCase().endsWith('.png')
+                ? 'image/png'
+                : file.name.toLowerCase().endsWith('.webp')
+                ? 'image/webp'
+                : 'image/jpeg');
+        final bytes = await file.readAsBytes();
+        selected.add({
+          'name': file.name,
+          'mime': mime,
+          'bytes': bytes,
+          'reference': newReference(),
         });
       }
+      error = null;
     } catch (e) {
-      if (mounted) setState(() => error = 'Could not open the photo picker.');
+      error = e is ApiException
+          ? e.message
+          : 'Could not open the photo picker.';
     }
+    if (mounted) setState(() => busy = false);
   }
 
+  Future<void> persist() => widget.draft.save({
+    'stage': stage,
+    'photos': selected.map((p) => Map.of(p)).toList(),
+  });
   Future<void> upload({bool draftOnly = false}) async {
-    final photo = image;
-    if (photo == null || busy) return;
-    final random = Random.secure();
-    requestId ??= List.generate(
-      24,
-      (_) => random.nextInt(256).toRadixString(16).padLeft(2, '0'),
-    ).join();
+    if (busy || selected.isEmpty) return;
     setState(() {
       busy = true;
+      uploading = !draftOnly;
       error = null;
     });
     try {
-      if (await photo.length() > 10 * 1024 * 1024) {
-        throw const ApiException('Choose a photo under 10 MB.', 413);
-      }
-      final mime =
-          photo.mimeType ??
-          (photo.name.toLowerCase().endsWith('.png')
-              ? 'image/png'
-              : photo.name.toLowerCase().endsWith('.webp')
-              ? 'image/webp'
-              : 'image/jpeg');
-      final bytes = await photo.readAsBytes();
-      await widget.draft.save({
-        'stage': stage,
-        'bytes': bytes,
-        'name': photo.name,
-        'mime': mime,
-        'reference': requestId,
-      });
-      if (draftOnly) {
-        if (mounted) Navigator.pop(context, false);
-        return;
-      }
-      if (mounted) setState(() => uploading = true);
-      await widget.api.upload(
-        widget.id,
-        stage,
-        bytes,
-        mime,
-        requestId!,
-        projectOnly: widget.projectName != null,
-      );
-      try {
-        await widget.draft.remove();
-      } catch (_) {
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              content: Text(
-                'Upload confirmed. Discard the remaining device draft in Alerts.',
-              ),
-            ),
+      await persist();
+      if (!draftOnly) {
+        while (selected.isNotEmpty) {
+          final photo = selected.first;
+          await widget.api.upload(
+            widget.id,
+            stage,
+            photo['bytes'] as Uint8List,
+            photo['mime'] as String,
+            photo['reference'] as String,
+            projectOnly: widget.projectName != null,
           );
+          selected.removeAt(0);
+          if (selected.isNotEmpty) await persist();
         }
+        await widget.draft.remove();
       }
-      if (mounted) Navigator.pop(context, true);
+      if (mounted) Navigator.pop(context, !draftOnly);
     } catch (e) {
       if (mounted) {
         setState(() {
-          error = e.toString();
           busy = false;
           uploading = false;
+          error = e.toString();
         });
       }
     }
@@ -1555,52 +2097,168 @@ class _UploadFormState extends State<UploadForm> {
   @override
   Widget build(BuildContext context) => PopScope(
     canPop: !busy,
-    child: AlertDialog(
-      scrollable: true,
-      title: Text(
-        widget.projectName == null
-            ? 'Add Photo'
-            : 'Upload to ${widget.projectName}',
-      ),
+    child: _FieldDialog(
+      request: widget.request,
+      cover: widget.cover,
+      busy: busy,
+      title: widget.projectName == null
+          ? 'Add Photos'
+          : 'Upload to ${widget.projectName}',
       content: SizedBox(
         width: 390,
         child: Column(
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            selectField(
-              'Photo Stage',
-              stage,
-              const ['Before', 'Progress', 'After'],
-              (value) {
-                if (!busy) {
-                  setState(() {
-                    stage = value!;
-                    requestId = null;
-                  });
-                }
-              },
-            ),
-            const SizedBox(height: 14),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              children: [
-                if (!kIsWeb)
-                  OutlinedButton.icon(
-                    onPressed: busy ? null : () => pick(ImageSource.camera),
-                    icon: const Icon(Icons.camera_alt_outlined),
-                    label: const Text('Take Photo'),
+            if (!kIsWeb && MediaQuery.sizeOf(context).width < 600)
+              SegmentedButton<String>(
+                style: SegmentedButton.styleFrom(
+                  selectedBackgroundColor: fieldGreen,
+                  selectedForegroundColor: Colors.white,
+                  backgroundColor: Colors.white,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(9),
                   ),
-                OutlinedButton.icon(
-                  onPressed: busy ? null : () => pick(ImageSource.gallery),
-                  icon: const Icon(Icons.image_outlined),
-                  label: const Text('Select Photo'),
                 ),
-              ],
+                showSelectedIcon: false,
+                segments: [
+                  for (final label in ['Before', 'Progress', 'After'])
+                    ButtonSegment(value: label, label: Text(label)),
+                ],
+                selected: {stage},
+                onSelectionChanged: busy
+                    ? null
+                    : (value) => setState(() {
+                        stage = value.single;
+                        for (final photo in selected) {
+                          photo['reference'] = newReference();
+                        }
+                      }),
+              )
+            else
+              selectField(
+                'Photo Stage',
+                stage,
+                const ['Before', 'Progress', 'After'],
+                (value) {
+                  if (!busy) {
+                    setState(() {
+                      stage = value!;
+                      for (final photo in selected) {
+                        photo['reference'] = newReference();
+                      }
+                    });
+                  }
+                },
+              ),
+            const SizedBox(height: 14),
+            CustomPaint(
+              foregroundPainter: const CaptureBorder(),
+              child: Container(
+                padding: const EdgeInsets.all(14),
+                decoration: BoxDecoration(
+                  color: Colors.white,
+
+                  borderRadius: BorderRadius.circular(12),
+                ),
+                child: Column(
+                  children: [
+                    const Icon(
+                      Icons.photo_camera_outlined,
+                      color: fieldGreen,
+                      size: 44,
+                    ),
+                    const SizedBox(height: 8),
+                    Text(
+                      'Add $stage Photos',
+                      style: const TextStyle(
+                        fontSize: 17,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Text(switch (stage) {
+                      'Before' =>
+                        'Capture or select photos showing the issue before work starts.',
+                      'After' => 'Capture the completed work.',
+                      _ => 'Capture work in progress.',
+                    }, textAlign: TextAlign.center),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: [
+                        if (!kIsWeb)
+                          OutlinedButton.icon(
+                            onPressed: busy
+                                ? null
+                                : () => pick(ImageSource.camera),
+                            icon: const Icon(Icons.camera_alt_outlined),
+                            label: const Text('Camera'),
+                          ),
+                        OutlinedButton.icon(
+                          onPressed: busy
+                              ? null
+                              : () => pick(ImageSource.gallery),
+                          icon: const Icon(Icons.image_outlined),
+                          label: const Text('Gallery'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
             ),
-            if (image != null)
-              Text(image!.name, maxLines: 2, overflow: TextOverflow.ellipsis),
+            if (selected.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              Text(
+                'Selected Photos (${selected.length})',
+                style: const TextStyle(fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 8),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  for (final photo in selected)
+                    Stack(
+                      children: [
+                        ClipRRect(
+                          borderRadius: BorderRadius.circular(10),
+                          child: Image.memory(
+                            photo['bytes'] as Uint8List,
+                            width: 105,
+                            height: 88,
+                            fit: BoxFit.cover,
+                            cacheWidth: 210,
+                            errorBuilder: (_, _, _) => const SizedBox(
+                              width: 105,
+                              height: 88,
+                              child: Icon(Icons.image_not_supported_outlined),
+                            ),
+                          ),
+                        ),
+                        Positioned(
+                          top: 3,
+                          right: 3,
+                          child: IconButton.filledTonal(
+                            tooltip: 'Remove photo',
+                            constraints: const BoxConstraints.tightFor(
+                              width: 30,
+                              height: 30,
+                            ),
+                            padding: EdgeInsets.zero,
+                            onPressed: busy
+                                ? null
+                                : () => setState(() => selected.remove(photo)),
+                            icon: const Icon(Icons.close, size: 17),
+                          ),
+                        ),
+                      ],
+                    ),
+                ],
+              ),
+            ],
             if (error != null)
               Text(error!, style: const TextStyle(color: Color(0xffa52b24))),
           ],
@@ -1612,13 +2270,13 @@ class _UploadFormState extends State<UploadForm> {
           child: const Text('Cancel'),
         ),
         TextButton(
-          onPressed: busy || image == null
+          onPressed: busy || selected.isEmpty
               ? null
               : () => upload(draftOnly: true),
           child: const Text('Save Draft'),
         ),
         FilledButton(
-          onPressed: image == null || busy ? null : upload,
+          onPressed: selected.isEmpty || busy ? null : upload,
           child: busy
               ? OperationProgress(uploading ? 'Uploading photo…' : 'Preparing…')
               : const Text('Upload Photo'),

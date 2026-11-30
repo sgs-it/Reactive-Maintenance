@@ -1,3 +1,4 @@
+import 'field_ui.dart';
 import 'dart:math';
 import 'package:flutter/foundation.dart';
 import 'package:image_picker/image_picker.dart';
@@ -30,6 +31,7 @@ class _EntryFormState extends State<EntryForm> {
   final key = GlobalKey<FormState>();
   final fields = <String, TextEditingController>{};
   String? jobId;
+  late bool enterProjectCode = widget.jobs.isEmpty;
   String priority = 'Medium';
   final otherCategoryKey = GlobalKey();
   final otherCategoryFocus = FocusNode();
@@ -45,9 +47,19 @@ class _EntryFormState extends State<EntryForm> {
   String reference = '';
   bool picking = false;
 
-  bool get linked => widget.jobs.any(
-    (job) => job['id'] == jobId && job['photos_linked'] == true,
-  );
+  bool get linked =>
+      !enterProjectCode &&
+      widget.jobs.any(
+        (job) =>
+            job['id'] == jobId &&
+            job['can_write'] != false &&
+            job['photos_linked'] == true,
+      );
+
+  void toggleProjectEntry() => setState(() {
+    enterProjectCode = !enterProjectCode;
+    photo = null;
+  });
 
   Future<void> choosePhoto(ImageSource source) async {
     if (picking || saving) return;
@@ -239,9 +251,11 @@ class _EntryFormState extends State<EntryForm> {
     if (category != 'Other') data.remove('other_category');
     if (widget.createJob) {
       data['emirate'] = emirate;
+      if (emirate != 'Other') data.remove('other_emirate');
     } else {
+      final projectCode = data.remove('project_code');
       data.addAll({
-        'job_id': jobId,
+        if (enterProjectCode) 'job_code': projectCode else 'job_id': jobId,
         'priority': priority,
         'category': category,
         'due_on': due!.toIso8601String().substring(0, 10),
@@ -282,7 +296,8 @@ class _EntryFormState extends State<EntryForm> {
   @override
   Widget build(BuildContext context) => PopScope(
     canPop: !saving && created == null && !picking,
-    child: AlertDialog(
+    child: FieldForm(
+      busy: saving || picking || created != null,
       scrollable: true,
       title: Text(widget.createJob ? newJobLabel : newServiceRequestLabel),
       content: SizedBox(
@@ -298,6 +313,7 @@ class _EntryFormState extends State<EntryForm> {
                   attachment()
                 else if (widget.createJob) ...[
                   input('site', 'Project Name', 160),
+                  input('job_code', 'Job Code', 60),
                   input('location', 'Location', 240),
                   input('client_name', 'Client Organization', 160),
                   selectField('Emirate', emirate, const [
@@ -308,31 +324,49 @@ class _EntryFormState extends State<EntryForm> {
                     'Umm Al Quwain',
                     'Ras Al Khaimah',
                     'Fujairah',
+                    'Other',
                   ], (value) => setState(() => emirate = value!)),
+                  if (emirate == 'Other')
+                    input('other_emirate', 'Emirate or Region', 60),
                 ] else ...[
-                  DropdownButtonFormField<String>(
-                    initialValue: jobId,
-                    isExpanded: true,
-                    decoration: const InputDecoration(labelText: 'Project'),
-                    items: [
-                      for (final job in widget.jobs)
-                        DropdownMenuItem(
-                          value: job['id'] as String,
-                          child: Text(
-                            '${job['code']} · ${job['site']}',
-                            overflow: TextOverflow.ellipsis,
+                  if (enterProjectCode)
+                    input('project_code', 'Project Job Code', 60)
+                  else
+                    DropdownButtonFormField<String>(
+                      initialValue: jobId,
+                      isExpanded: true,
+                      decoration: const InputDecoration(labelText: 'Project'),
+                      items: [
+                        for (final job in widget.jobs)
+                          DropdownMenuItem(
+                            value: job['id'] as String,
+                            child: Text(
+                              '${job['code']} · ${job['site']}',
+                              overflow: TextOverflow.ellipsis,
+                            ),
                           ),
+                      ],
+                      onChanged: (value) => setState(() {
+                        jobId = value;
+                        photo = null;
+                      }),
+                      validator: (value) =>
+                          value == null ? 'Select a project.' : null,
+                    ),
+                  if (widget.jobs.isNotEmpty)
+                    Align(
+                      alignment: Alignment.centerLeft,
+                      child: TextButton(
+                        onPressed: toggleProjectEntry,
+                        child: Text(
+                          enterProjectCode
+                              ? 'Select a project'
+                              : 'Enter a project job code',
                         ),
-                    ],
-                    onChanged: (value) => setState(() {
-                      jobId = value;
-                      photo = null;
-                    }),
-                    validator: (value) =>
-                        value == null ? 'Select a project.' : null,
-                  ),
+                      ),
+                    ),
                   const SizedBox(height: 12),
-                  if (widget.allowPhotos) attachment(),
+                  if (widget.allowPhotos && !enterProjectCode) attachment(),
                   input('title', 'Request Title', 160),
                   input('description', 'Description', 4000, lines: 3),
                   TextFormField(
@@ -553,7 +587,8 @@ class _ChangePasswordFormState extends State<ChangePasswordForm> {
   @override
   Widget build(BuildContext context) => PopScope(
     canPop: !saving,
-    child: AlertDialog(
+    child: FieldForm(
+      busy: saving,
       scrollable: true,
       title: const Text('Change Password'),
       content: SizedBox(
@@ -577,9 +612,10 @@ class _ChangePasswordFormState extends State<ChangePasswordForm> {
               ),
               input(replacement, 'New Password', (value) {
                 if (value == null ||
-                    value.length < 14 ||
+                    value.length < 6 ||
+                    value.length > 256 ||
                     value != value.trim()) {
-                  return 'Use at least 14 characters with no leading or trailing spaces.';
+                  return 'Use 6–256 characters with no spaces at either end.';
                 }
                 if (value == current.text) {
                   return 'Choose a different password.';
@@ -662,7 +698,8 @@ class _AccessFormState extends State<AccessForm> {
   }
 
   @override
-  Widget build(BuildContext context) => AlertDialog(
+  Widget build(BuildContext context) => FieldForm(
+    busy: busy,
     title: const Text('Grant Project Access'),
     content: SizedBox(
       width: 395,

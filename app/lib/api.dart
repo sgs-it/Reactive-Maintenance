@@ -124,6 +124,16 @@ class Api {
     return data['user'] as Data;
   }
 
+  Future<Data> resumeSession(String savedToken) async {
+    token = savedToken;
+    try {
+      return (await get('session'))['user'] as Data;
+    } catch (_) {
+      token = null;
+      rethrow;
+    }
+  }
+
   void dispose() => _http.close();
 }
 
@@ -159,7 +169,7 @@ const statusLabels = {
   'in_progress': 'In Progress',
   'on_hold': 'On Hold',
   'pending': 'Pending',
-  'verification': 'Pending Verification',
+  'verification': 'Awaiting Verification',
   'rework': 'Rework Required',
   'engineer_review': 'Pending Engineer Review',
   'closed': 'Closed',

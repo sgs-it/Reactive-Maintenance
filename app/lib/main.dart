@@ -1,5 +1,9 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/foundation.dart' show kIsWeb;
 import 'api.dart';
+import 'field_ui.dart';
+import 'package:hive_flutter/hive_flutter.dart';
+import 'biometrics.dart';
 import 'workspace.dart';
 
 void main() => runApp(const RmcsApp());
@@ -26,6 +30,7 @@ class _RmcsAppState extends State<RmcsApp> {
   void initState() {
     super.initState();
     api.onSessionExpired = () {
+      AndroidBiometrics.clear().ignore();
       if (!mounted) return;
       navigator.currentState?.popUntil((route) => route.isFirst);
       setState(() {
@@ -45,6 +50,7 @@ class _RmcsAppState extends State<RmcsApp> {
   void signOut() {
     api.post('logout', {}).ignore();
     api.token = null;
+    AndroidBiometrics.clear().ignore();
     setState(() => user = null);
   }
 
@@ -65,9 +71,37 @@ class _RmcsAppState extends State<RmcsApp> {
           onSurface: ink,
           outlineVariant: line,
         ),
-        scaffoldBackgroundColor: canvas,
+        scaffoldBackgroundColor: kIsWeb ? canvas : const Color(0xfff5f8f8),
+        cardTheme: kIsWeb
+            ? null
+            : CardThemeData(
+                color: Colors.white,
+                surfaceTintColor: Colors.transparent,
+                elevation: 1,
+                shadowColor: const Color(0x30466860),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                  side: const BorderSide(color: fieldBorder),
+                ),
+              ),
+        chipTheme: kIsWeb
+            ? null
+            : const ChipThemeData(
+                backgroundColor: Colors.white,
+                selectedColor: Color(0xffd5eedb),
+                side: BorderSide(color: fieldBorder),
+                showCheckmark: false,
+              ),
+
         appBarTheme: const AppBarTheme(
           backgroundColor: Colors.white,
+          centerTitle: !kIsWeb,
+          titleTextStyle: TextStyle(
+            fontSize: 19,
+            color: fieldInk,
+            fontWeight: FontWeight.w700,
+            letterSpacing: -.4,
+          ),
           surfaceTintColor: Colors.transparent,
         ),
         inputDecorationTheme: InputDecorationTheme(
@@ -89,6 +123,25 @@ class _RmcsAppState extends State<RmcsApp> {
         filledButtonTheme: FilledButtonThemeData(
           style: FilledButton.styleFrom(
             minimumSize: const Size(0, 46),
+            foregroundColor: Colors.white,
+            backgroundBuilder: kIsWeb
+                ? null
+                : (context, states, child) => Ink(
+                    decoration: BoxDecoration(
+                      borderRadius: BorderRadius.circular(10),
+                      gradient: states.contains(WidgetState.disabled)
+                          ? null
+                          : const LinearGradient(
+                              colors: [
+                                Color(0xff368721),
+                                Color(0xff007249),
+                                Color(0xff075b43),
+                              ],
+                            ),
+                    ),
+                    child: child,
+                  ),
+
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(10),
             ),
@@ -151,9 +204,57 @@ class _SignInState extends State<SignIn> {
   );
   bool loading = false;
   bool obscure = true;
+  bool rememberEmail = false;
+  Future<Box<String>> preferences() async {
+    await Hive.initFlutter();
+    return Hive.openBox<String>('rmcs_login_preferences');
+  }
+
+  Future<void> restoreEmail() async {
+    final saved = (await preferences()).get('email');
+    if (mounted && email.text.isEmpty && saved != null) {
+      setState(() {
+        email.text = saved;
+        rememberEmail = true;
+      });
+    }
+  }
+
+  void loginHelp(String message) => showDialog<void>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      content: Text(message),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx),
+          child: const Text('OK'),
+        ),
+      ],
+    ),
+  );
+
+  bool biometricAvailable = false;
+  bool biometricSaved = false;
+  bool enableBiometrics = false;
   late String? error = widget.sessionExpired
       ? 'Your session has expired. Sign in again to continue.'
       : null;
+
+  @override
+  void initState() {
+    super.initState();
+    if (!kIsWeb) restoreEmail().ignore();
+    refreshBiometrics().ignore();
+  }
+
+  Future<void> refreshBiometrics() async {
+    final state = await AndroidBiometrics.status();
+    if (!mounted) return;
+    setState(() {
+      biometricAvailable = state.available;
+      biometricSaved = state.saved;
+    });
+  }
 
   @override
   void dispose() {
@@ -172,9 +273,68 @@ class _SignInState extends State<SignIn> {
     });
     try {
       final user = await widget.api.login(email.text.trim(), password.text);
+      if (!kIsWeb && rememberEmail) {
+        try {
+          await (await preferences()).put('email', email.text.trim());
+        } catch (_) {}
+      }
+      if (AndroidBiometrics.supported) {
+        try {
+          await AndroidBiometrics.clear();
+          if (enableBiometrics &&
+              !await AndroidBiometrics.save(
+                widget.api.serverOrigin,
+                widget.api.token!,
+              )) {
+            showBiometricSetupMessage();
+          }
+        } catch (_) {
+          if (enableBiometrics) showBiometricSetupMessage();
+        }
+      }
       if (mounted) widget.onSignIn(user);
     } catch (failure) {
       if (mounted) setState(() => error = failure.toString());
+    } finally {
+      if (mounted) setState(() => loading = false);
+    }
+  }
+
+  void showBiometricSetupMessage() {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(
+      const SnackBar(
+        content: Text(
+          'Biometric setup was skipped. Use your password next time.',
+        ),
+      ),
+    );
+  }
+
+  Future<void> biometricSignIn() async {
+    if (loading) return;
+    setState(() {
+      loading = true;
+      error = null;
+    });
+    try {
+      final token = await AndroidBiometrics.unlock(widget.api.serverOrigin);
+      if (token == null) return;
+      final user = await widget.api.resumeSession(token);
+      if (mounted) widget.onSignIn(user);
+    } on ApiException catch (failure) {
+      if (failure.status == 401) AndroidBiometrics.clear().ignore();
+      if (mounted) {
+        setState(() {
+          if (failure.status == 401) biometricSaved = false;
+          error = failure.status == 401
+              ? 'Your session has expired. Sign in with your password.'
+              : failure.message;
+        });
+      }
+    } catch (_) {
+      refreshBiometrics().ignore();
+      if (mounted) setState(() => error = 'Use your RMCS password to sign in.');
     } finally {
       if (mounted) setState(() => loading = false);
     }
@@ -185,6 +345,7 @@ class _SignInState extends State<SignIn> {
     body: LayoutBuilder(
       builder: (context, space) {
         final wide = space.maxWidth >= 850;
+        final phone = !wide && !kIsWeb;
         return Row(
           children: [
             if (wide)
@@ -235,9 +396,14 @@ class _SignInState extends State<SignIn> {
                 ),
               ),
             Expanded(
-              child: Center(
+              child: Align(
+                alignment: phone ? Alignment.topCenter : Alignment.center,
                 child: SingleChildScrollView(
-                  padding: const EdgeInsets.all(26),
+                  padding: phone
+                      ? EdgeInsets.only(
+                          bottom: MediaQuery.paddingOf(context).bottom + 12,
+                        )
+                      : const EdgeInsets.all(26),
                   child: ConstrainedBox(
                     constraints: const BoxConstraints(maxWidth: 392),
                     child: Form(
@@ -246,92 +412,233 @@ class _SignInState extends State<SignIn> {
                         child: Column(
                           crossAxisAlignment: CrossAxisAlignment.stretch,
                           children: [
-                            if (!wide) ...[
-                              const Brand(),
-                              const SizedBox(height: 34),
-                            ],
-                            const Text(
-                              'Sign In to RMCS',
-                              style: TextStyle(
-                                fontSize: 33,
-                                fontWeight: FontWeight.w800,
-                                letterSpacing: -.9,
+                            if (phone) ...[
+                              Image.asset(
+                                'assets/login-garden.jpg',
+                                width: double.infinity,
+                                height: space.maxHeight * .27,
+                                fit: BoxFit.cover,
+                                excludeFromSemantics: true,
                               ),
-                            ),
-                            const SizedBox(height: 8),
-                            const Text(
-                              'Use your staff or client account.',
-                              style: TextStyle(fontSize: 15, color: muted),
-                            ),
-                            const SizedBox(height: 30),
-                            if (Api.needsOrigin) ...[
-                              TextFormField(
-                                controller: server,
-                                keyboardType: TextInputType.url,
-                                decoration: const InputDecoration(
-                                  labelText: 'Company Server URL',
-                                  hintText: 'https://rmcs.example.com',
-                                  prefixIcon: Icon(Icons.language),
+                              const Padding(
+                                padding: EdgeInsets.symmetric(
+                                  horizontal: 30,
+                                  vertical: 10,
                                 ),
-                                validator: (value) =>
-                                    companyOrigin(value ?? '') == null
-                                    ? 'Enter the HTTPS address provided by your company.'
-                                    : null,
+                                child: Row(
+                                  children: [
+                                    Brand(),
+                                    SizedBox(width: 10),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            'RMCS',
+                                            style: TextStyle(
+                                              fontSize: 34,
+                                              height: 1.0,
+                                              fontWeight: FontWeight.w900,
+                                            ),
+                                          ),
+                                          Text(
+                                            'Reactive Maintenance Control System',
+                                            style: TextStyle(
+                                              fontSize: 16,
+                                              height: 1.2,
+                                            ),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
                               ),
-                              const SizedBox(height: 13),
+                            ] else ...[
+                              if (!wide) const Brand(),
+                              const Text(
+                                'Sign In to RMCS',
+                                style: TextStyle(
+                                  fontSize: 33,
+                                  fontWeight: FontWeight.w800,
+                                ),
+                              ),
+                              const Text('Use your staff or client account.'),
+                              const SizedBox(height: 24),
                             ],
-                            TextFormField(
-                              controller: email,
-                              keyboardType: TextInputType.emailAddress,
-                              autofillHints: const [AutofillHints.username],
-                              decoration: const InputDecoration(
-                                labelText: 'Email Address',
-                                prefixIcon: Icon(Icons.alternate_email),
+                            Padding(
+                              padding: EdgeInsets.symmetric(
+                                horizontal: phone ? 18 : 0,
                               ),
-                              validator: (value) =>
-                                  (value?.contains('@') ?? false)
-                                  ? null
-                                  : 'Enter your email.',
-                            ),
-                            const SizedBox(height: 13),
-                            TextFormField(
-                              controller: password,
-                              obscureText: obscure,
-                              autofillHints: const [AutofillHints.password],
-                              onFieldSubmitted: (_) => signIn(),
-                              decoration: InputDecoration(
-                                labelText: 'Password',
-                                prefixIcon: const Icon(Icons.lock_outline),
-                                suffixIcon: IconButton(
-                                  tooltip: obscure
-                                      ? 'Show Password'
-                                      : 'Hide Password',
-                                  onPressed: () =>
-                                      setState(() => obscure = !obscure),
-                                  icon: Icon(
-                                    obscure
-                                        ? Icons.visibility_outlined
-                                        : Icons.visibility_off_outlined,
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.stretch,
+                                children: [
+                                  if (Api.needsOrigin) ...[
+                                    TextFormField(
+                                      controller: server,
+                                      keyboardType: TextInputType.url,
+                                      decoration: const InputDecoration(
+                                        labelText: 'Company Server URL',
+                                        hintText: 'https://rmcs.example.com',
+                                        prefixIcon: Icon(Icons.language),
+                                      ),
+                                      validator: (value) =>
+                                          companyOrigin(value ?? '') == null
+                                          ? 'Enter the HTTPS address provided by your company.'
+                                          : null,
+                                    ),
+                                    const SizedBox(height: 13),
+                                  ],
+                                  TextFormField(
+                                    controller: email,
+                                    keyboardType: TextInputType.emailAddress,
+                                    autofillHints: const [
+                                      AutofillHints.username,
+                                    ],
+                                    decoration: const InputDecoration(
+                                      labelText: 'Email Address',
+                                      prefixIcon: Icon(Icons.alternate_email),
+                                    ),
+                                    validator: (value) =>
+                                        (value?.contains('@') ?? false)
+                                        ? null
+                                        : 'Enter your email.',
                                   ),
-                                ),
+                                  const SizedBox(height: 13),
+                                  TextFormField(
+                                    controller: password,
+                                    obscureText: obscure,
+                                    autofillHints: const [
+                                      AutofillHints.password,
+                                    ],
+                                    onFieldSubmitted: (_) => signIn(),
+                                    decoration: InputDecoration(
+                                      labelText: 'Password',
+                                      prefixIcon: const Icon(
+                                        Icons.lock_outline,
+                                      ),
+                                      suffixIcon: IconButton(
+                                        tooltip: obscure
+                                            ? 'Show Password'
+                                            : 'Hide Password',
+                                        onPressed: () =>
+                                            setState(() => obscure = !obscure),
+                                        icon: Icon(
+                                          obscure
+                                              ? Icons.visibility_outlined
+                                              : Icons.visibility_off_outlined,
+                                        ),
+                                      ),
+                                    ),
+                                    validator: (value) =>
+                                        value?.isNotEmpty == true
+                                        ? null
+                                        : 'Enter your password.',
+                                  ),
+                                  if (phone)
+                                    Wrap(
+                                      alignment: WrapAlignment.spaceBetween,
+                                      crossAxisAlignment:
+                                          WrapCrossAlignment.center,
+                                      children: [
+                                        Row(
+                                          mainAxisSize: MainAxisSize.min,
+                                          children: [
+                                            Checkbox(
+                                              value: rememberEmail,
+                                              onChanged: (v) async {
+                                                setState(
+                                                  () => rememberEmail =
+                                                      v ?? false,
+                                                );
+                                                if (!rememberEmail) {
+                                                  try {
+                                                    await (await preferences())
+                                                        .delete('email');
+                                                  } catch (_) {}
+                                                }
+                                              },
+                                            ),
+                                            const Text('Remember email'),
+                                          ],
+                                        ),
+                                        TextButton(
+                                          onPressed: () => loginHelp(
+                                            'Contact your RMCS manager to reset your account password.',
+                                          ),
+                                          child: const Text('Forgot password?'),
+                                        ),
+                                      ],
+                                    ),
+                                  if (biometricAvailable)
+                                    CheckboxListTile(
+                                      contentPadding: EdgeInsets.zero,
+                                      controlAffinity:
+                                          ListTileControlAffinity.leading,
+                                      title: const Text(
+                                        'Enable biometric sign-in on this phone',
+                                      ),
+                                      value: enableBiometrics,
+                                      onChanged: loading
+                                          ? null
+                                          : (value) => setState(
+                                              () => enableBiometrics =
+                                                  value ?? false,
+                                            ),
+                                    ),
+                                  if (error != null) ...[
+                                    const SizedBox(height: 12),
+                                    Text(
+                                      error!,
+                                      style: const TextStyle(
+                                        color: Color(0xffa52b24),
+                                      ),
+                                    ),
+                                  ],
+                                  const SizedBox(height: 22),
+                                  FilledButton(
+                                    onPressed: loading ? null : signIn,
+                                    child: Text(
+                                      loading
+                                          ? 'Signing in…'
+                                          : phone
+                                          ? 'Log In'
+                                          : 'Sign In',
+                                    ),
+                                  ),
+                                  if (biometricSaved || phone) ...[
+                                    const Row(
+                                      children: [
+                                        Expanded(child: Divider()),
+                                        Padding(
+                                          padding: EdgeInsets.symmetric(
+                                            horizontal: 12,
+                                          ),
+                                          child: Text("or"),
+                                        ),
+                                        Expanded(child: Divider()),
+                                      ],
+                                    ),
+                                    const SizedBox(height: 10),
+                                    OutlinedButton.icon(
+                                      onPressed: loading
+                                          ? null
+                                          : biometricSaved
+                                          ? biometricSignIn
+                                          : () => loginHelp(
+                                              biometricAvailable
+                                                  ? 'Enable biometric sign-in during your first password login on this phone.'
+                                                  : 'Enroll a supported fingerprint or face credential in your phone settings to use biometric login.',
+                                            ),
+                                      icon: const Icon(Icons.fingerprint),
+                                      label: const Text(
+                                        'Log In with Biometrics',
+                                      ),
+                                    ),
+                                  ],
+                                ],
                               ),
-                              validator: (value) => value?.isNotEmpty == true
-                                  ? null
-                                  : 'Enter your password.',
-                            ),
-                            if (error != null) ...[
-                              const SizedBox(height: 12),
-                              Text(
-                                error!,
-                                style: const TextStyle(
-                                  color: Color(0xffa52b24),
-                                ),
-                              ),
-                            ],
-                            const SizedBox(height: 22),
-                            FilledButton(
-                              onPressed: loading ? null : signIn,
-                              child: Text(loading ? 'Signing in…' : 'Sign In'),
                             ),
                           ],
                         ),

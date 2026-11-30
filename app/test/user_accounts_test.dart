@@ -37,20 +37,20 @@ void main() {
     expect(fields, findsNWidgets(3));
     await tester.enterText(fields.at(0), 'Test User');
     await tester.enterText(fields.at(1), 'tester@example.test');
-    await tester.enterText(fields.at(2), 'too short');
+    await tester.enterText(fields.at(2), 'Ab1!x');
     await tester.tap(find.text('Create Account'));
     await tester.pumpAndSettle();
     expect(api.submitted, isNull);
-    expect(find.textContaining('Use 14'), findsOneWidget);
+    expect(find.textContaining('Use 6'), findsOneWidget);
 
-    await tester.enterText(fields.at(2), 'test-password-123');
+    await tester.enterText(fields.at(2), 'Ab1!xy');
     await tester.tap(find.text('Create Account'));
     await tester.pumpAndSettle();
     expect(api.submitted, {
       'name': 'Test User',
       'email': 'tester@example.test',
       'role': 'foreman',
-      'password': 'test-password-123',
+      'password': 'Ab1!xy',
     });
   });
 

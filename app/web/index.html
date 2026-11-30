@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html>
+<html lang="en">
 <head>
   <!--
     If you are serving your web app in a path other than the root, change the
@@ -18,7 +18,7 @@
 
   <meta charset="UTF-8">
   <meta content="IE=Edge" http-equiv="X-UA-Compatible">
-  <meta name="description" content="Reactive Maintenance Control System">
+  <meta name="description" content="Sign in to Italian Planters RMCS to manage service requests, work assignments, and maintenance reports.">
 
   <!-- iOS meta tags & icons -->
   <meta name="mobile-web-app-capable" content="yes">
@@ -27,10 +27,27 @@
   <link rel="apple-touch-icon" href="icons/Icon-192.png">
 
   <!-- Favicon -->
-  <link rel="icon" type="image/png" href="favicon.png"/>
+  <link rel="icon" type="image/png" sizes="96x96" href="/favicon.png">
 
-  <title>RMCS | Reactive Maintenance</title>
+  <title>RMCS Sign In | Italian Planters</title>
   <link rel="manifest" href="manifest.json">
+  <style>
+    #rmcs-startup {
+      position: fixed;
+      inset: 0;
+      z-index: 2;
+      display: grid;
+      place-content: center;
+      gap: 8px;
+      padding: 24px;
+      background: #f4f7f4;
+      color: #176245;
+      text-align: center;
+      font: 16px system-ui, sans-serif;
+    }
+    #rmcs-startup h1 { margin: 0; font-size: 24px; }
+    #rmcs-startup p { margin: 0; color: #40574d; }
+  </style>
 </head>
 <body>
   <!--
@@ -41,6 +58,17 @@
     For more details:
     * https://docs.flutter.dev/platform-integration/web/initialization
   -->
-  <script src="flutter_bootstrap.js" async></script>
+  <main id="rmcs-startup">
+    <h1>Italian Planters RMCS</h1>
+    <p id="rmcs-startup-status" role="status">Loading sign-in…</p>
+    <noscript><p>Enable JavaScript to sign in.</p></noscript>
+  </main>
+  <script>
+    window.addEventListener('flutter-first-frame', () => {
+      document.getElementById('rmcs-startup').remove();
+    }, { once: true });
+  </script>
+  <script src="flutter_bootstrap.js" async
+    onerror="document.getElementById('rmcs-startup-status').textContent = 'Could not load RMCS. Reload the page to try again.'"></script>
 </body>
 </html>
